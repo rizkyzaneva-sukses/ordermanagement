@@ -802,7 +802,7 @@ export const GLOSSARY = {
   },
   'stock.auto': {
     title: 'Kurangi stok otomatis',
-    body: 'Kalau menyala: stok master berkurang sendiri saat pesanan dibayar, lalu angka barunya dikirim ke semua toko. Pesanan yang batal sebelum dikirim mengembalikan stoknya.',
+    body: 'Kalau menyala: stok master berkurang sendiri saat pesanan dibayar, lalu angka barunya dikirim ke semua toko. Pesanan yang batal tidak mengembalikan stok — cek barangnya lalu tambah manual lewat Edit Stok.',
     items: [
       { term: 'Retur', text: 'Tidak otomatis. Cek barang fisiknya, lalu tambah lewat Edit Stok.' },
       { term: 'Mulai dihitung', text: 'Hanya pesanan setelah saklar dinyalakan. Isi stok yang benar dulu (stock opname) sebelum menyalakan.' },
@@ -853,7 +853,7 @@ export const GLOSSARY = {
     body: 'Daftar setiap perubahan stok master ini: kapan, berapa, dan penyebabnya.',
     items: [
       { term: 'Pesanan', text: 'Stok berkurang karena pesanan dibayar.' },
-      { term: 'Batal', text: 'Stok kembali karena pesanan dibatalkan.' },
+      { term: 'Batal', text: 'Stok kembali karena pesanan dibatalkan (hanya catatan lama sebelum 12 Nov 2026; sekarang pesanan batal ditambah manual).' },
       { term: 'Edit manual', text: 'Diubah lewat Edit Stok; nama pengubahnya tercatat.' },
       { term: 'Import', text: 'Diubah lewat Import Stok (file Excel); nama pengubahnya tercatat.' },
     ],

@@ -476,7 +476,7 @@ export default function StockPage() {
         </h1>
         <p className="text-sm text-gray-500 dark:text-slate-400">
           {autoSince
-            ? 'Stok master produk. Berkurang sendiri saat pesanan dibayar dan kembali saat pesanan batal. '
+            ? 'Stok master produk. Berkurang sendiri saat pesanan dibayar. Pesanan batal dan retur ditambah manual. '
             : 'Stok master produk. Diisi manual — angka ini tidak ikut berkurang saat ada pesanan (stok di Shopee tetap berkurang sendiri). '}
           Setiap perubahan langsung dikirim ke semua listing Shopee yang terikat.
         </p>
@@ -496,7 +496,7 @@ export default function StockPage() {
             </p>
             <p className="text-xs text-gray-500 dark:text-slate-400 mt-0.5">
               {autoSince
-                ? 'Pesanan yang dibayar mengurangi stok, pesanan batal sebelum dikirim mengembalikannya. Barang retur ditambah manual lewat Edit Stok.'
+                ? 'Pesanan yang dibayar mengurangi stok. Pesanan batal dan barang retur tidak kembali sendiri — tambah manual lewat Edit Stok.'
                 : 'Saat menyala, pesanan yang dibayar mengurangi stok master lalu angkanya dikirim ke semua toko.'}
             </p>
           </div>
@@ -872,7 +872,7 @@ export default function StockPage() {
                   dibayar tapi belum dikirim.
                 </li>
                 <li>• Hanya pesanan yang masuk <b>setelah ini</b> yang mengurangi stok.</li>
-                <li>• Pesanan batal sebelum dikirim mengembalikan stoknya. Barang retur ditambah manual.</li>
+                <li>• Pesanan batal dan barang retur <b>tidak</b> mengembalikan stok sendiri — tambah manual lewat Edit Stok.</li>
                 <li>• Pesanan dari listing yang belum dijadikan master tidak mengurangi apa pun.</li>
               </ul>
             ) : (
