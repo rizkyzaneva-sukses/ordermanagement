@@ -104,6 +104,24 @@ function readImage(item) {
 }
 
 /**
+ * Package weight in grams.
+ *
+ * Shopee returns `weight` in kilograms as a string or number (e.g. "0.35" = 350g).
+ * A variation can carry its own `model.weight`; when it does not (absent or 0),
+ * it inherits the parent item's weight.
+ *
+ * @param {Object} source - An item or a model
+ * @param {Object|null} [fallback=null] - Parent item when `source` is a model
+ * @returns {number|null}
+ */
+function readWeightGram(source, fallback = null) {
+  const n = Number(source?.weight);
+  if (Number.isFinite(n) && n > 0) return Math.round(n * 1000);
+  if (fallback && fallback !== source) return readWeightGram(fallback, null);
+  return null;
+}
+
+/**
  * Turn one item (plus its models, if any) into the rows we store.
  *
  * An item with variations sells through its models, not through itself, so it
@@ -131,6 +149,7 @@ function buildListingRows(item, models = []) {
       modelName: null,
       price: readPrice(item),
       stock: readStock(item),
+      weightGram: readWeightGram(item),
     }];
   }
 
@@ -147,6 +166,7 @@ function buildListingRows(item, models = []) {
     modelName: model.model_name || null,
     price: readPrice(model),
     stock: readStock(model),
+    weightGram: readWeightGram(model, item),
   }));
 }
 
@@ -265,6 +285,7 @@ async function upsertListings(store, rows) {
       status: row.status,
       price: row.price,
       stock: row.stock,
+      weightGram: row.weightGram ?? null,
       imageUrl: row.imageUrl,
       lastSyncedAt: now,
     };
@@ -570,6 +591,7 @@ module.exports = {
   buildListingRows,
   readPrice,
   readStock,
+  readWeightGram,
   // Exported for testing: decides which endpoint reads a given item's stock, and
   // getting it wrong writes an item-level total onto every variation of it.
   planStockRefresh,

@@ -26,7 +26,7 @@ const {
 const { pushMasterStock } = require('../services/stockPush');
 const {
   MAX_ROWS, MASTER_COLUMNS, MASTER_REQUIRED, STOCK_COLUMNS, STOCK_REQUIRED,
-  readRows, planMasterImport, planStockImport,
+  LISTING_EXPORT_COLUMNS, readRows, planMasterImport, planStockImport,
 } = require('../services/masterImport');
 const { buildWorkbook, readSheet } = require('../services/importWorkbook');
 const { stockPushQueue, hasQueueWorkers } = require('../services/queue');
@@ -54,6 +54,52 @@ async function visibleStoreIds(user) {
   return access.map(a => a.storeId);
 }
 
+const LISTING_STATUS_LABELS = {
+  NORMAL: 'Aktif',
+  UNLIST: 'Diarsipkan',
+  BANNED: 'Diblokir',
+  DELETED: 'Dihapus',
+};
+
+/**
+ * Build the Prisma `where` clause for listing queries (GET /listings and
+ * GET /listings/export) so the Excel export matches what the operator sees.
+ *
+ * @returns {Promise<{ where: Object|null, forbidden?: boolean }>}
+ */
+async function buildListingWhere(user, query = {}) {
+  const where = {};
+  const allowed = await visibleStoreIds(user);
+  if (allowed) where.storeId = { in: allowed };
+
+  if (query.storeId) {
+    const storeId = String(query.storeId);
+    if (allowed && !allowed.includes(storeId)) {
+      return { where: null, forbidden: true };
+    }
+    where.storeId = storeId;
+  }
+
+  if (query.status) where.status = String(query.status);
+
+  // "Which listings still need a master?" is the question this whole screen
+  // exists to answer, so it is a first-class filter rather than something to
+  // eyeball down a column.
+  if (query.mapped === 'no') where.productId = null;
+  if (query.mapped === 'yes') where.productId = { not: null };
+
+  if (query.search) {
+    const search = String(query.search);
+    where.OR = [
+      { name: { contains: search, mode: 'insensitive' } },
+      { sku: { contains: search, mode: 'insensitive' } },
+      { itemId: { contains: search } },
+    ];
+  }
+
+  return { where };
+}
+
 /**
  * GET /listings
  * The catalogue, filtered and paginated.
@@ -65,34 +111,9 @@ router.get('/listings', async (req, res) => {
     const page = Math.max(1, parseInt(req.query.page, 10) || 1);
     const limit = Math.min(MAX_LIMIT, Math.max(1, parseInt(req.query.limit, 10) || 20));
 
-    const where = {};
-
-    const allowed = await visibleStoreIds(req.user);
-    if (allowed) where.storeId = { in: allowed };
-
-    if (req.query.storeId) {
-      // Intersected with the allowed set rather than replacing it
-      if (allowed && !allowed.includes(req.query.storeId)) {
-        return res.json({ success: true, data: { listings: [], total: 0, page, limit } });
-      }
-      where.storeId = req.query.storeId;
-    }
-
-    if (req.query.status) where.status = req.query.status;
-
-    // "Which listings still need a master?" is the question this whole screen
-    // exists to answer, so it is a first-class filter rather than something to
-    // eyeball down a column.
-    if (req.query.mapped === 'no') where.productId = null;
-    if (req.query.mapped === 'yes') where.productId = { not: null };
-
-    if (req.query.search) {
-      const search = String(req.query.search);
-      where.OR = [
-        { name: { contains: search, mode: 'insensitive' } },
-        { sku: { contains: search, mode: 'insensitive' } },
-        { itemId: { contains: search } },
-      ];
+    const { where, forbidden } = await buildListingWhere(req.user, req.query);
+    if (forbidden || !where) {
+      return res.json({ success: true, data: { listings: [], total: 0, page, limit } });
     }
 
     const [listings, total] = await Promise.all([
@@ -116,6 +137,92 @@ router.get('/listings', async (req, res) => {
   } catch (err) {
     console.error('GET /products/listings error:', err);
     return res.status(500).json({ success: false, error: 'Gagal memuat katalog produk' });
+  }
+});
+
+/**
+ * GET /listings/export
+ * Download the currently filtered catalogue as an .xlsx file (including package
+ * weight in grams), per store or across all accessible stores.
+ *
+ * Query: storeId, status, mapped=yes|no, search
+ */
+router.get('/listings/export', async (req, res) => {
+  try {
+    const { where, forbidden } = await buildListingWhere(req.user, req.query);
+    if (forbidden || !where) {
+      return res.status(403).json({ success: false, error: 'Kamu tidak punya akses ke toko ini' });
+    }
+
+    const total = await prisma.productListing.count({ where });
+    if (total > MAX_ROWS) {
+      return res.status(400).json({
+        success: false,
+        error: `Ada ${total} listing pada filter ini, lebih dari batas ${MAX_ROWS} baris per file. Pilih satu toko dulu.`,
+      });
+    }
+
+    const listings = await prisma.productListing.findMany({
+      where,
+      include: {
+        store: { select: { name: true } },
+        product: { select: { masterSku: true } },
+      },
+      orderBy: [{ storeId: 'asc' }, { itemId: 'asc' }, { name: 'asc' }],
+    });
+
+    const items = new Map();
+    for (const l of listings) {
+      const key = `${l.storeId}:${l.itemId}`;
+      if (!items.has(key)) items.set(key, []);
+      items.get(key).push(l);
+    }
+
+    const rows = [];
+    for (const siblings of items.values()) {
+      const itemName = itemNameOf(siblings);
+      for (const l of siblings) {
+        rows.push({
+          store: l.store?.name ?? '',
+          product: itemName,
+          variant: variantNameOf(l, itemName) ?? '',
+          sku: l.sku ?? '',
+          masterSku: l.product?.masterSku ?? '',
+          weightGram: l.weightGram ?? '',
+          price: l.price ?? '',
+          stock: l.stock ?? '',
+          status: LISTING_STATUS_LABELS[l.status] || l.status || '',
+        });
+      }
+    }
+    rows.sort((a, b) => a.store.localeCompare(b.store, 'id') || a.product.localeCompare(b.product, 'id'));
+
+    const buffer = await buildWorkbook({
+      sheet: 'Produk',
+      columns: LISTING_EXPORT_COLUMNS,
+      rows,
+      guide: [
+        'Daftar Produk & Gramasi (Berat)',
+        'Satu baris = satu produk atau satu varian produk di Shopee sesuai filter yang dipilih di halaman Produk.',
+        'Berat (gr) — berat paket dalam satuan gram dari Shopee. Jika kolom ini kosong, tekan "Tarik Katalog" (atau "Tarik Katalog Toko Ini") di halaman Produk untuk memperbarui data dari Shopee.',
+        'Master SKU — kode Master SKU yang terikat di OrderPro (kosong jika listing belum dipetakan).',
+        'Harga & Stok Shopee — harga jual dan stok listing di Shopee menurut penarikan/penyegaran terakhir.',
+      ],
+    });
+
+    let storeLabel = 'semua-toko';
+    if (req.query.storeId) {
+      const storeRow = listings[0]?.store || await prisma.store.findUnique({
+        where: { id: String(req.query.storeId) },
+        select: { name: true },
+      });
+      storeLabel = storeRow?.name || 'toko';
+    }
+    const slug = storeLabel.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'toko';
+    return sendWorkbook(res, buffer, `produk-${slug}-${fileDate()}.xlsx`);
+  } catch (err) {
+    console.error('GET /products/listings/export error:', err);
+    return res.status(500).json({ success: false, error: 'Gagal membuat file produk' });
   }
 });
 
@@ -1259,6 +1366,7 @@ router.get('/masters/import-template', async (req, res) => {
           product: itemName,
           variant: variantNameOf(l, itemName) ?? '',
           sku: l.sku ?? '',
+          weightGram: l.weightGram ?? '',
           listingStock: l.stock ?? '',
           masterSku: l.sku ?? '',
           masterName: itemName,
@@ -1454,6 +1562,7 @@ router.get('/masters/stock-export', async (req, res) => {
       include: {
         _count: { select: { listings: true } },
         masterProduct: { select: { name: true } },
+        listings: { select: { weightGram: true } },
       },
       orderBy: [{ masterSku: 'asc' }],
     });
@@ -1465,6 +1574,7 @@ router.get('/masters/stock-export', async (req, res) => {
         masterSku: m.masterSku,
         masterName: m.masterProduct?.name ?? m.name,
         variant: m.variantName ?? '',
+        weightGram: m.listings.find(l => l.weightGram !== null && l.weightGram !== undefined)?.weightGram ?? '',
         bound: m._count.listings,
         currentStock: m.stock,
         newStock: '',

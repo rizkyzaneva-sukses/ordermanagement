@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from 'react'
 import api from '@/lib/api'
+import { downloadFile, readFileError } from '@/lib/download'
 import Pagination from '@/components/Pagination'
 import HelpTip, { HelpTipFor, Labelled } from '@/components/HelpTip'
 import FilterField from '@/components/FilterField'
@@ -20,6 +21,7 @@ import {
   X,
   Copy,
   FileSpreadsheet,
+  Download,
 } from 'lucide-react'
 
 interface Listing {
@@ -33,6 +35,7 @@ interface Listing {
   status: string
   price: number | null
   stock: number | null
+  weightGram?: number | null
   imageUrl: string | null
   lastSyncedAt: string | null
   store: { id: string; name: string; platform: string }
@@ -168,6 +171,9 @@ const statusClass: Record<string, string> = {
 const rupiah = (n: number | null) =>
   n === null ? '—' : `Rp ${n.toLocaleString('id-ID')}`
 
+const formatWeight = (gram: number | null | undefined) =>
+  gram === null || gram === undefined ? '—' : `${gram.toLocaleString('id-ID')} gr`
+
 function relativeTime(iso: string): string {
   const seconds = Math.floor((Date.now() - new Date(iso).getTime()) / 1000)
   if (seconds < 60) return 'baru saja'
@@ -220,6 +226,7 @@ export default function ProductsPage() {
   const [draftCount, setDraftCount] = useState<number | null>(null)
   const [copyOpen, setCopyOpen] = useState(false)
   const [importOpen, setImportOpen] = useState(false)
+  const [exporting, setExporting] = useState(false)
 
   useEffect(() => {
     if (new URLSearchParams(window.location.search).get('tab') === 'drafts') setTab('drafts')
@@ -579,6 +586,23 @@ export default function ProductsPage() {
     }
   }
 
+  const handleExportListings = async () => {
+    setExporting(true)
+    setMessage(null)
+    try {
+      const params: Record<string, string> = {}
+      if (storeId) params.storeId = storeId
+      if (status) params.status = status
+      if (mapped) params.mapped = mapped
+      if (search) params.search = search
+      await downloadFile('/products/listings/export', params, 'produk-listing.xlsx')
+    } catch (err) {
+      setMessage({ type: 'error', text: await readFileError(err, 'Gagal mengunduh file produk') })
+    } finally {
+      setExporting(false)
+    }
+  }
+
   return (
     <div className="space-y-4">
       <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
@@ -877,6 +901,17 @@ export default function ProductsPage() {
             </button>
             <HelpTip term="btn.importMaster" />
           </div>
+          <div className="flex items-center gap-1.5">
+            <button
+              onClick={handleExportListings}
+              disabled={busy || exporting}
+              className="btn-secondary flex items-center gap-2 text-sm"
+            >
+              {exporting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
+              <span>{storeId ? 'Export Produk Toko Ini' : 'Export Produk'}</span>
+            </button>
+            <HelpTip term="btn.exportListings" />
+          </div>
         </Pagination>
         {/* Below `md`, one card per listing; the eight-column table only ever
             showed half its columns on a phone. */}
@@ -941,6 +976,12 @@ export default function ProductsPage() {
                         </span>
                       )}
                       <span className="ml-auto whitespace-nowrap text-gray-700 dark:text-slate-200">
+                        {l.weightGram != null && (
+                          <>
+                            <span className="text-gray-500 dark:text-slate-400">{formatWeight(l.weightGram)}</span>
+                            <span className="text-gray-400 dark:text-slate-500"> · </span>
+                          </>
+                        )}
                         {rupiah(l.price)}
                         <span className="text-gray-400 dark:text-slate-500"> · stok </span>
                         {l.stock === null
@@ -973,15 +1014,16 @@ export default function ProductsPage() {
                 <th className="px-4 py-3"><Labelled term="col.listing.sku">SKU</Labelled></th>
                 <th className="px-4 py-3"><Labelled term="col.listing.master">Master</Labelled></th>
                 <th className="px-4 py-3"><Labelled term="col.listing.status">Status</Labelled></th>
+                <th className="px-4 py-3 text-right"><Labelled term="col.listing.weight">Berat</Labelled></th>
                 <th className="px-4 py-3 text-right"><Labelled term="col.listing.price">Harga</Labelled></th>
                 <th className="px-4 py-3 text-right"><Labelled term="col.listing.stock">Stok</Labelled></th>
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-200 dark:divide-slate-700">
               {loading ? (
-                <tr><td colSpan={8} className="px-4 py-8 text-center text-gray-500 dark:text-slate-400">Memuat…</td></tr>
+                <tr><td colSpan={9} className="px-4 py-8 text-center text-gray-500 dark:text-slate-400">Memuat…</td></tr>
               ) : listings.length === 0 ? (
-                <tr><td colSpan={8} className="px-4 py-8 text-center text-gray-500 dark:text-slate-400">Tidak ada listing yang cocok dengan filter.</td></tr>
+                <tr><td colSpan={9} className="px-4 py-8 text-center text-gray-500 dark:text-slate-400">Tidak ada listing yang cocok dengan filter.</td></tr>
               ) : listings.map((l) => (
                 <tr
                   key={l.id}
@@ -1026,6 +1068,7 @@ export default function ProductsPage() {
                       <HelpTipFor prefix="listingStatus" value={l.status} />
                     </div>
                   </td>
+                  <td className="px-4 py-3 text-right text-gray-600 dark:text-slate-300 whitespace-nowrap">{formatWeight(l.weightGram)}</td>
                   <td className="px-4 py-3 text-right text-gray-700 dark:text-slate-200">{rupiah(l.price)}</td>
                   <td className="px-4 py-3 text-right">
                     {/* A blank stock is not zero. Shopee's response shape varies,

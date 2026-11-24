@@ -27,6 +27,7 @@ const MASTER_COLUMNS = [
   { key: 'product', header: 'Nama Produk', width: 42 },
   { key: 'variant', header: 'Varian', width: 20 },
   { key: 'sku', header: 'SKU Shopee', width: 22, text: true },
+  { key: 'weightGram', header: 'Berat (gr)', width: 12 },
   { key: 'listingStock', header: 'Stok Shopee', width: 12 },
   { key: 'masterSku', header: 'Master SKU', width: 24, text: true, edit: true },
   { key: 'masterName', header: 'Nama Master Produk', width: 42, edit: true },
@@ -40,11 +41,25 @@ const STOCK_COLUMNS = [
   { key: 'masterSku', header: 'Master SKU', width: 24, text: true, locked: true },
   { key: 'masterName', header: 'Nama Master Produk', width: 42 },
   { key: 'variant', header: 'Varian', width: 20 },
+  { key: 'weightGram', header: 'Berat (gr)', width: 12 },
   { key: 'bound', header: 'Varian Terikat', width: 14 },
   { key: 'currentStock', header: 'Stok Sekarang', width: 14 },
   { key: 'newStock', header: 'Stok Baru', width: 12, edit: true },
 ];
 const STOCK_REQUIRED = ['masterSku', 'newStock'];
+
+/** Columns of the Export Produk (.xlsx) file on the Produk page (filterable per shop). */
+const LISTING_EXPORT_COLUMNS = [
+  { key: 'store', header: 'Toko', width: 22 },
+  { key: 'product', header: 'Nama Produk', width: 42 },
+  { key: 'variant', header: 'Varian', width: 22 },
+  { key: 'sku', header: 'SKU Shopee', width: 24, text: true },
+  { key: 'masterSku', header: 'Master SKU', width: 24, text: true },
+  { key: 'weightGram', header: 'Berat (gr)', width: 12 },
+  { key: 'price', header: 'Harga', width: 14 },
+  { key: 'stock', header: 'Stok Shopee', width: 14 },
+  { key: 'status', header: 'Status', width: 14 },
+];
 
 /**
  * How a header cell is compared: case, spacing and anything in brackets are
@@ -379,6 +394,7 @@ module.exports = {
   MASTER_REQUIRED,
   STOCK_COLUMNS,
   STOCK_REQUIRED,
+  LISTING_EXPORT_COLUMNS,
   headerKey,
   parseStockCell,
   readRows,

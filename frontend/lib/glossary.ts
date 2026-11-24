@@ -541,6 +541,11 @@ export const GLOSSARY = {
     body: 'Membuat banyak master sekaligus lewat file Excel, tanpa membuka Jadikan Master satu per satu. Unduh template berisi semua listing yang belum punya master, rapikan Master SKU-nya di Excel, lalu unggah lagi.',
     hint: 'Tidak ada yang tersimpan sebelum kamu membaca pratinjau dan menekan Simpan.',
   },
+  'btn.exportListings': {
+    title: 'Export Produk (.xlsx)',
+    body: 'Mengunduh daftar produk/varian sesuai filter yang sedang dipilih (termasuk per toko, status, pemetaan, dan pencarian) dalam bentuk file Excel (.xlsx), lengkap dengan kolom Berat (gram), SKU, Master SKU, Harga, dan Stok.',
+    hint: 'Pilih satu toko di filter Toko (misalnya Zaneva) kalau hanya ingin mengunduh data produk toko tersebut. Kalau kolom Berat masih kosong, tekan "Tarik Katalog Toko Ini" dulu.',
+  },
   'import.template': {
     title: 'Kolom template',
     items: [
@@ -639,6 +644,11 @@ export const GLOSSARY = {
   'col.listing.status': {
     title: 'Status listing',
     body: 'Keadaan listing di Shopee: Aktif, Diarsipkan, Diblokir, atau Dihapus.',
+  },
+  'col.listing.weight': {
+    title: 'Berat (gram)',
+    body: 'Gramasi / berat paket produk atau varian di Shopee dalam satuan gram (dikonversi otomatis dari kg). Tanda "—" berarti katalog belum ditarik ulang sejak fitur berat ditambahkan.',
+    hint: 'Tekan "Tarik Katalog" atau "Tarik Katalog Toko Ini" untuk mengambil data berat terbaru dari Shopee.',
   },
   'col.listing.price': {
     title: 'Harga',

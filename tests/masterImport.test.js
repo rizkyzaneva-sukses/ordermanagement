@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 
 const {
   MASTER_COLUMNS, MASTER_REQUIRED, STOCK_COLUMNS, STOCK_REQUIRED,
-  parseStockCell, readRows, planMasterImport, planStockImport,
+  LISTING_EXPORT_COLUMNS, parseStockCell, readRows, planMasterImport, planStockImport,
 } = require('../src/services/masterImport.js');
 const { buildWorkbook, readSheet, cellText } = require('../src/services/importWorkbook.js');
 const { normaliseSku } = require('../src/services/productMapping.js');
@@ -207,11 +207,36 @@ test('the stock export reads back with its own columns', async () => {
   const buffer = await buildWorkbook({
     sheet: 'Stok',
     columns: STOCK_COLUMNS,
-    rows: [{ masterSku: 'BELVA-BLACK', masterName: 'Belva', variant: 'Black', bound: 3, currentStock: 90, newStock: 120 }],
+    rows: [{ masterSku: 'BELVA-BLACK', masterName: 'Belva', variant: 'Black', weightGram: 300, bound: 3, currentStock: 90, newStock: 120 }],
     guide: ['Petunjuk'],
   });
   const { rows } = readRows(await readSheet(buffer), STOCK_COLUMNS, STOCK_REQUIRED);
-  assert.deepEqual([rows[0].masterSku, rows[0].currentStock, rows[0].newStock], ['BELVA-BLACK', '90', '120']);
+  assert.deepEqual([rows[0].masterSku, rows[0].weightGram, rows[0].currentStock, rows[0].newStock], ['BELVA-BLACK', '300', '90', '120']);
+});
+
+test('the listing export workbook writes weightGram and preserves leading-zero SKUs', async () => {
+  const buffer = await buildWorkbook({
+    sheet: 'Produk',
+    columns: LISTING_EXPORT_COLUMNS,
+    rows: [{
+      store: 'Zaneva Official Shop',
+      product: 'Zora Cap',
+      variant: 'Black',
+      sku: '00991',
+      masterSku: 'ZORA-BLACK',
+      weightGram: 60,
+      price: 122000,
+      stock: 45,
+      status: 'Aktif',
+    }],
+    guide: ['Daftar Produk & Gramasi (Berat)'],
+  });
+  const { rows, error } = readRows(await readSheet(buffer), LISTING_EXPORT_COLUMNS, ['store', 'product', 'weightGram']);
+  assert.equal(error, undefined);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].store, 'Zaneva Official Shop');
+  assert.equal(rows[0].sku, '00991');
+  assert.equal(rows[0].weightGram, '60');
 });
 
 test('a file that is not an .xlsx is a 400, not a crash', async () => {

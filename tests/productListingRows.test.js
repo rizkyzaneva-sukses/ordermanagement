@@ -6,7 +6,7 @@ const assert = require('node:assert/strict');
 process.env.SHOPEE_PARTNER_ID = process.env.SHOPEE_PARTNER_ID || '1';
 process.env.SHOPEE_PARTNER_KEY = process.env.SHOPEE_PARTNER_KEY || 'test-key';
 
-const { buildListingRows, readPrice, readStock } = require('../src/services/productSync.js');
+const { buildListingRows, readPrice, readStock, readWeightGram } = require('../src/services/productSync.js');
 
 const item = (over = {}) => ({
   item_id: 111,
@@ -14,6 +14,7 @@ const item = (over = {}) => ({
   item_sku: 'Y-Sidney',
   item_status: 'NORMAL',
   has_model: false,
+  weight: '0.35',
   image: { image_url_list: ['https://cf.shopee/a.jpg', 'https://cf.shopee/b.jpg'] },
   price_info: [{ current_price: 150000, original_price: 199000 }],
   stock_info_v2: { summary_info: { total_available_stock: 7 } },
@@ -28,6 +29,7 @@ test('an item without variations becomes exactly one row', () => {
   assert.equal(rows[0].sku, 'Y-Sidney');
   assert.equal(rows[0].price, 150000);
   assert.equal(rows[0].stock, 7);
+  assert.equal(rows[0].weightGram, 350);
   assert.equal(rows[0].imageUrl, 'https://cf.shopee/a.jpg');
 });
 
@@ -112,4 +114,17 @@ test('item and variation names are kept apart for the parent master', () => {
   assert.equal(rows[0].modelName, 'XL / Navy');
   assert.equal(rows[1].modelName, null);
   assert.equal(buildListingRows(item(), [])[0].modelName, null);
+});
+
+test('weight in kg is converted to grams, with per-variation override and item fallback', () => {
+  assert.equal(readWeightGram({ weight: '0.06' }), 60);
+  assert.equal(readWeightGram({ weight: 0.275 }), 275);
+  assert.equal(readWeightGram({ weight: '0' }), null);
+  assert.equal(readWeightGram({}), null);
+
+  const rows = buildListingRows(item({ has_model: true, weight: '0.3' }), [
+    { model_id: 1, model_name: 'Reguler' },
+    { model_id: 2, model_name: 'Bundling', weight: '0.65' },
+  ]);
+  assert.deepEqual(rows.map(r => r.weightGram), [300, 650]);
 });

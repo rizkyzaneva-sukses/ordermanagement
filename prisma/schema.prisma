@@ -168,6 +168,10 @@ model ProductListing {
   // from Product.stock, which is what we intend it to be — the gap between the
   // two is the whole point of a stock sync.
   stock        Int?
+  // Package weight in grams (Shopee item.weight or model.weight, converted from
+  // kg). Null on rows pulled before this column existed, until the next
+  // catalogue pull.
+  weightGram   Int?
   imageUrl     String?
   lastSyncedAt DateTime?
   createdAt    DateTime  @default(now())
