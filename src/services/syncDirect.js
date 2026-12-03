@@ -14,7 +14,7 @@
 const prisma         = require('../prisma/client.js');
 const shopeeService  = require('./shopee.js');
 const tiktokService  = require('./tiktok.js');
-const { ensureFreshToken, isReconnectError } = require('./tokens.js');
+const { ensureFreshToken, ensureTikTokShopCipher, isReconnectError } = require('./tokens.js');
 const { orderNeedsDetail } = require('./orderRefresh.js');
 const { buildSyncCheck } = require('../utils/syncCheck.js');
 
@@ -367,6 +367,246 @@ async function filterOrdersNeedingDetail(storeId, discovered, listStatuses) {
     orderNeedsDetail(listStatuses.get(orderSn), byOrderSn.get(orderSn)));
 }
 
+// ── TikTok Shop v2 (202309) helpers ───────────────────────────────────────────
+
+/**
+ * Map a TikTok Shop API v2 (202309) order status into OrderPro's canonical
+ * status + logisticsStatus pair so every tab, deadline, print guard, and
+ * sync check behaves identically to Shopee.
+ *
+ * `ON_HOLD` is paid but inside TikTok's 1-hour remorse/fraud window — mapping
+ * it to READY_TO_SHIP + LOGISTICS_NOT_START makes it visible in "Perlu Diproses"
+ * while keeping the ship button disabled until TikTok moves it to
+ * `AWAITING_SHIPMENT` (LOGISTICS_READY).
+ *
+ * @param {string|null|undefined} orderStatus
+ * @param {string|null|undefined} [cancelStatus]
+ * @returns {{ status: string|null, logisticsStatus: string|null }}
+ */
+function mapTikTokStatus(orderStatus, cancelStatus = null) {
+  const raw = String(orderStatus || '').toUpperCase();
+  const cancel = String(cancelStatus || '').toUpperCase();
+
+  if (
+    raw &&
+    raw !== 'CANCELLED' &&
+    (cancel === 'CANCELLATION_REQUEST_PENDING' || cancel === 'CANCELLATION_REQUEST_PROCESSING')
+  ) {
+    return { status: 'IN_CANCEL', logisticsStatus: null };
+  }
+
+  switch (raw) {
+    case 'UNPAID':
+      return { status: 'UNPAID', logisticsStatus: null };
+    case 'ON_HOLD':
+      return { status: 'READY_TO_SHIP', logisticsStatus: 'LOGISTICS_NOT_START' };
+    case 'AWAITING_SHIPMENT':
+    case 'PARTIALLY_SHIPPING':
+      return { status: 'READY_TO_SHIP', logisticsStatus: 'LOGISTICS_READY' };
+    case 'AWAITING_COLLECTION':
+      return { status: 'PROCESSED', logisticsStatus: 'LOGISTICS_REQUEST_CREATED' };
+    case 'IN_TRANSIT':
+      return { status: 'SHIPPED', logisticsStatus: 'LOGISTICS_PICKUP_DONE' };
+    case 'DELIVERED':
+      return { status: 'TO_CONFIRM_RECEIVE', logisticsStatus: 'LOGISTICS_DELIVERY_DONE' };
+    case 'COMPLETED':
+      return { status: 'COMPLETED', logisticsStatus: 'LOGISTICS_DELIVERY_DONE' };
+    case 'CANCELLED':
+      return { status: 'CANCELLED', logisticsStatus: 'LOGISTICS_REQUEST_CANCELED' };
+    default:
+      return { status: raw || null, logisticsStatus: null };
+  }
+}
+
+/**
+ * Aggregate TikTok Shop v202309 `line_items` (one entry per physical unit)
+ * into clean per-SKU rows with summed quantities for OrderPro's display,
+ * order value calculation, and packing labels.
+ */
+function aggregateTikTokLineItems(lineItems) {
+  if (!Array.isArray(lineItems) || lineItems.length === 0) return [];
+
+  const grouped = new Map();
+  for (const item of lineItems) {
+    if (!item || typeof item !== 'object') continue;
+    const itemId = item.product_id != null ? String(item.product_id) : null;
+    const modelId = item.sku_id != null ? String(item.sku_id) : '';
+    const name = item.product_name || 'Product';
+    const variant = item.sku_name || undefined;
+    const sku = item.seller_sku || undefined;
+    const price = tiktokService.parseNumericAmount(
+      item.sale_price ?? item.original_price ?? 0
+    );
+    const qty = Math.max(1, Math.trunc(tiktokService.parseNumericAmount(item.quantity)) || 1);
+    const key = `${itemId || name}::${modelId}::${price}`;
+
+    if (!grouped.has(key)) {
+      grouped.set(key, {
+        name,
+        ...(variant ? { variant } : {}),
+        ...(sku ? { sku } : {}),
+        quantity: qty,
+        price,
+        ...(itemId ? { itemId } : {}),
+        ...(modelId ? { modelId } : {}),
+      });
+    } else {
+      grouped.get(key).quantity += qty;
+    }
+  }
+
+  return [...grouped.values()];
+}
+
+/** Extract province & city from TikTok v202309 `recipient_address.district_info`. */
+function extractTikTokAddress(addr = {}) {
+  const districts = Array.isArray(addr?.district_info) ? addr.district_info : [];
+  const byLevel = (level) =>
+    districts.find((d) => String(d?.address_level || '').toUpperCase() === level)?.address_name || '';
+
+  return {
+    buyerName:       addr?.name || 'Unknown',
+    buyerAddress:    addr?.full_address || addr?.address_detail || '',
+    buyerPhone:      addr?.phone_number || addr?.phone || '',
+    buyerProvince:   byLevel('L1') || addr?.state || addr?.region || '',
+    buyerCity:       byLevel('L2') || addr?.city || '',
+    buyerPostalCode: addr?.postal_code || addr?.zip_code || '',
+  };
+}
+
+/** Parse a TikTok Unix timestamp (seconds) into Date or null. */
+function parseTikTokTimestamp(val) {
+  const n = Number(val);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return new Date(n * 1000);
+}
+
+/**
+ * Expand one TikTok Shop v2 (202309) order object into one OrderPro row per package.
+ *
+ * Keeps all IDs (orderId, packageNumber, buyerUserId, itemId, modelId) as
+ * strings to prevent int64 precision loss, guards numeric fields against "-",
+ * and aggregates per-unit `line_items`.
+ *
+ * @param {Object} order - Entry from `/order/202309/orders/search` or `/order/202309/orders`
+ * @returns {Object[]}
+ */
+function expandTikTokOrderToPackages(order) {
+  const orderId = String(order.id || order.order_id || '');
+  const rawLineItems = Array.isArray(order.line_items) ? order.line_items : [];
+  const addr = extractTikTokAddress(order.recipient_address || {});
+  const mapped = mapTikTokStatus(
+    order.status || order.order_status,
+    order.cancel_status || (order.is_buyer_request_cancel ? 'CANCELLATION_REQUEST_PENDING' : null)
+  );
+
+  // Deadline: prefer Ready-To-Ship SLA, then Time-To-Ship / collection due time
+  const shipByDate =
+    parseTikTokTimestamp(order.rts_sla_time) ||
+    parseTikTokTimestamp(order.tts_sla_time) ||
+    parseTikTokTimestamp(order.collection_due_time) ||
+    null;
+
+  const orderDate = parseTikTokTimestamp(order.create_time) || new Date();
+  const paymentMethod = order.is_cod
+    ? 'COD'
+    : (order.payment_method_name || 'NON_COD');
+
+  const common = {
+    orderId,
+    ...addr,
+    buyerUserId:        order.user_id != null ? String(order.user_id) : null,
+    buyerNote:          order.buyer_message || null,
+    paymentMethod,
+    status:             mapped.status,
+    logisticsStatus:    mapped.logisticsStatus,
+    logisticsChannelId: null,
+    shipByDate,
+    orderDate,
+  };
+
+  // Collect distinct package IDs from order.packages and line_items[].package_id
+  const packageIds = [];
+  const seenPkg = new Set();
+  for (const p of Array.isArray(order.packages) ? order.packages : []) {
+    if (p?.id != null && String(p.id) !== '') {
+      const id = String(p.id);
+      if (!seenPkg.has(id)) {
+        seenPkg.add(id);
+        packageIds.push(id);
+      }
+    }
+  }
+  for (const li of rawLineItems) {
+    if (li?.package_id != null && String(li.package_id) !== '') {
+      const id = String(li.package_id);
+      if (!seenPkg.has(id)) {
+        seenPkg.add(id);
+        packageIds.push(id);
+      }
+    }
+  }
+
+  if (packageIds.length === 0) {
+    const firstCourier = rawLineItems.find((li) => li?.shipping_provider_name)?.shipping_provider_name;
+    const firstTracking = rawLineItems.find((li) => li?.tracking_number)?.tracking_number;
+    const trackingNumber = order.tracking_number || firstTracking || null;
+
+    return [{
+      ...common,
+      packageNumber:   '',
+      shippingCourier: order.shipping_provider || firstCourier || '',
+      shippingService: order.delivery_option_name || (trackingNumber ? 'REG' : ''),
+      trackingNumber,
+      items:           aggregateTikTokLineItems(rawLineItems),
+    }];
+  }
+
+  const rawOrderStatus = String(order.status || order.order_status || '').toUpperCase();
+
+  return packageIds.map((packageId, idx) => {
+    const pkgLineItems = rawLineItems.filter((li) => String(li?.package_id || '') === packageId);
+    const itemsForPkg = pkgLineItems.length > 0 ? pkgLineItems : (packageIds.length === 1 ? rawLineItems : []);
+
+    const pkgTracking =
+      itemsForPkg.find((li) => li?.tracking_number)?.tracking_number ||
+      (packageIds.length === 1 ? order.tracking_number : null) ||
+      null;
+
+    const pkgCourier =
+      itemsForPkg.find((li) => li?.shipping_provider_name)?.shipping_provider_name ||
+      order.shipping_provider ||
+      '';
+
+    // For PARTIALLY_SHIPPING orders, refine each package's status from its own line items
+    let status = common.status;
+    let logisticsStatus = common.logisticsStatus;
+    if (rawOrderStatus === 'PARTIALLY_SHIPPING') {
+      const itemStatus = itemsForPkg.find((li) => li?.display_status)?.display_status;
+      if (itemStatus) {
+        const refined = mapTikTokStatus(itemStatus);
+        if (refined.status) status = refined.status;
+        if (refined.logisticsStatus) logisticsStatus = refined.logisticsStatus;
+      } else if (pkgTracking) {
+        status = 'PROCESSED';
+        logisticsStatus = 'LOGISTICS_REQUEST_CREATED';
+      }
+    }
+
+    return {
+      ...common,
+      packageNumber:   packageId,
+      status,
+      logisticsStatus,
+      shippingCourier: pkgCourier,
+      shippingService: order.delivery_option_name || (pkgTracking ? 'REG' : ''),
+      trackingNumber:  pkgTracking,
+      items:           aggregateTikTokLineItems(itemsForPkg),
+      _packageIndex:   idx,
+    };
+  });
+}
+
 // ── Core sync function ────────────────────────────────────────────────────────
 
 /**
@@ -390,12 +630,11 @@ async function runStoreSync(storeId) {
   const shopId      = store.shopId;
 
   let orders = [];
-  // Shopee only: every order_sn the platform mentioned this run, whether or not
-  // we went on to fetch its detail.
+  // Platform-wide tracking for reconciliation and post-run syncCheck
   let shopeeSeenSns = null;
-  // Kept for the post-run check: what Shopee said sits in each status, which is
-  // the only independent yardstick this app has for its own data.
   let shopeeStatuses = null;
+  let tiktokSeenIds = null;
+  let tiktokShopCipher = null;
   const unansweredStatuses = new Set();
   // A status pass that fails takes every order in that status out of the run,
   // which used to be a console.warn and nothing else — the sync still reported
@@ -569,40 +808,83 @@ async function runStoreSync(storeId) {
       }
     }
   } else if (store.platform === 'TIKTOK') {
-    const now           = Math.floor(Date.now() / 1000);
-    const thirtyDaysAgo = now - 30 * 24 * 60 * 60;
+    const now            = Math.floor(Date.now() / 1000);
+    const fifteenDaysAgo = now - 15 * 24 * 60 * 60;
 
-    const searchResp = await tiktokService.searchOrders(accessToken, {
-      orderStatus:    'AWAITING_SHIP',
-      createTimeFrom: thirtyDaysAgo,
-      createTimeTo:   now,
-      pageSize:       100,
+    tiktokShopCipher = await ensureTikTokShopCipher(store, accessToken);
+
+    const byOrderId = new Map();
+    const listStartedAt = Date.now();
+
+    // Pass 1: all orders created in the last 15 days (omitting order_status
+    // returns every status in one cursor sweep, minimizing API calls).
+    try {
+      const createdList = await tiktokService.getAllOrders(accessToken, tiktokShopCipher, {
+        createTimeGe: fifteenDaysAgo,
+        createTimeLt: now,
+        pageSize:     100,
+        sortField:    'create_time',
+        sortOrder:    'DESC',
+      });
+      console.log(`[sync] TikTok create_time (15d): ${createdList.length} order(s)`);
+      for (const o of createdList) {
+        if (o?.id) byOrderId.set(String(o.id), o);
+      }
+    } catch (err) {
+      console.warn(`[sync] TikTok create_time pass failed: ${err.message}`);
+      warnings.push(`tiktok/create_time: ${err.message}`);
+      unansweredStatuses.add('READY_TO_SHIP');
+    }
+
+    // Pass 2: orders updated in the last 15 days — catches orders created >15d
+    // ago that recently moved to PROCESSED / SHIPPED / COMPLETED / CANCELLED.
+    try {
+      const updatedList = await tiktokService.getAllOrders(accessToken, tiktokShopCipher, {
+        updateTimeGe: fifteenDaysAgo,
+        updateTimeLt: now,
+        pageSize:     100,
+        sortField:    'update_time',
+        sortOrder:    'DESC',
+      });
+      console.log(`[sync] TikTok update_time (15d): ${updatedList.length} order(s)`);
+      for (const o of updatedList) {
+        if (!o?.id) continue;
+        const id = String(o.id);
+        const prev = byOrderId.get(id);
+        if (!prev || Number(o.update_time || 0) >= Number(prev.update_time || 0)) {
+          byOrderId.set(id, o);
+        }
+      }
+    } catch (err) {
+      console.warn(`[sync] TikTok update_time pass failed: ${err.message}`);
+      warnings.push(`tiktok/update_time: ${err.message}`);
+      unansweredStatuses.add('PROCESSED');
+    }
+
+    // Fail the sync cleanly if BOTH passes errored (e.g., revoked token / network down)
+    if (warnings.length >= 2 && byOrderId.size === 0) {
+      throw new Error(warnings.join(' | '));
+    }
+
+    console.log(`[sync] TikTok total unique orders: ${byOrderId.size} in ${secondsSince(listStartedAt)}s`);
+
+    tiktokSeenIds = new Set(byOrderId.keys());
+    const tiktokStatusMap = new Map();
+
+    // TikTok's /order/202309/orders/search returns full order objects (items,
+    // packages, recipient address, tracking, SLA), so we expand directly.
+    orders = [...byOrderId.values()].flatMap((o) => {
+      const rows = expandTikTokOrderToPackages(o);
+      if (rows[0]?.status) {
+        tiktokStatusMap.set(String(o.id), rows[0].status);
+      }
+      return rows.map((row) => ({
+        ...row,
+        status: row.status || 'READY_TO_SHIP',
+      }));
     });
 
-    const orderIds = (searchResp.orders || []).map(o => o.order_id);
-
-    if (orderIds.length > 0) {
-      const detailResp = await tiktokService.getOrderDetail(accessToken, orderIds);
-      orders = (detailResp.orders || []).map(o => ({
-        orderId:         o.order_id,
-        buyerName:       o.buyer_info?.name || 'Unknown',
-        buyerAddress:    o.recipient_address?.address_detail || '',
-        buyerPhone:      o.recipient_address?.phone || '',
-        buyerCity:       o.recipient_address?.city || '',
-        buyerProvince:   o.recipient_address?.state || '',
-        buyerPostalCode: o.recipient_address?.zip_code || '',
-        items: (o.line_items || []).map(item => ({
-          name:     item.product_name,
-          quantity: item.quantity || 1,
-          price:    item.sale_price || 0,
-        })),
-        shippingCourier: o.shipping_provider || '',
-        shippingService: '',
-        trackingNumber:  o.tracking_number || null,
-        status:          'READY_TO_SHIP',
-        orderDate:       new Date((o.create_time || now) * 1000),
-      }));
-    }
+    shopeeStatuses = tiktokStatusMap;
   } else {
     throw new Error(`Unsupported platform: ${store.platform}`);
   }
@@ -611,19 +893,18 @@ async function runStoreSync(storeId) {
 
   const { created, updated } = await upsertOrderRows(storeId, orders);
 
-  // Anything Shopee did not hand back this run is still sitting in the database
-  // with whatever status it had last time — see reconcileUnseenShopeeOrders.
+  // Anything the platform did not hand back this run is still sitting in the
+  // database with whatever status it had last time — reconcile stale rows.
   let reconciled = 0;
   if (store.platform === 'SHOPEE' && shopeeSeenSns) {
     reconciled = await reconcileUnseenShopeeOrders(store, accessToken, shopeeSeenSns);
+  } else if (store.platform === 'TIKTOK' && tiktokSeenIds && tiktokShopCipher) {
+    reconciled = await reconcileUnseenTikTokOrders(store, accessToken, tiktokShopCipher, tiktokSeenIds);
   }
 
-  // Does what we now hold actually agree with what Shopee reported? Asked after
-  // the writes and the reconciliation, so it grades the finished run rather
-  // than its starting point — "sync berhasil" only ever meant the request went
-  // through, which is a different claim entirely.
+  // Does what we now hold actually agree with what the marketplace reported?
   let syncCheck = null;
-  if (store.platform === 'SHOPEE' && shopeeStatuses) {
+  if ((store.platform === 'SHOPEE' || store.platform === 'TIKTOK') && shopeeStatuses) {
     try {
       const localRows = await prisma.order.findMany({
         where: { storeId },
@@ -635,7 +916,7 @@ async function runStoreSync(storeId) {
         localRows,
         unanswered: [...unansweredStatuses],
       });
-      console.log(`[sync] Check for store ${storeId}: ${syncCheck.matched ? 'cocok dengan Shopee' : 'ADA SELISIH'}` +
+      console.log(`[sync] Check for store ${storeId} (${store.platform}): ${syncCheck.matched ? 'cocok' : 'ADA SELISIH'}` +
         (syncCheck.missingLocally ? ` — ${syncCheck.missingLocally} pesanan tidak tersimpan` : ''));
     } catch (err) {
       // A diagnostic must never be able to fail the sync it is diagnosing.
@@ -945,6 +1226,55 @@ async function reconcileUnseenShopeeOrders(store, accessToken, seenOrderSns) {
 }
 
 /**
+ * Re-read TikTok orders that are still actionable or settling locally but were
+ * not returned in the 15-day search passes, so delivered/cancelled/completed
+ * rows never go stale indefinitely.
+ */
+async function reconcileUnseenTikTokOrders(store, accessToken, shopCipher, seenOrderIds) {
+  const unseenIn = async (statuses) => {
+    const rows = await prisma.order.findMany({
+      where: { storeId: store.id, status: { in: statuses } },
+      select: { orderId: true },
+      distinct: ['orderId'],
+      orderBy: { updatedAt: 'asc' },
+    });
+    return rows.map((r) => r.orderId).filter((id) => !seenOrderIds.has(id));
+  };
+
+  const actionable = await unseenIn(ACTIONABLE_STATUSES);
+  const settling = actionable.length >= RECONCILE_LIMIT ? [] : await unseenIn(SETTLING_STATUSES);
+  const { orderSns: unseen, deferred, fromSettling } = planReconciliation(actionable, settling);
+
+  if (unseen.length === 0) return 0;
+
+  console.log(`[sync] Reconciling ${unseen.length} TikTok order(s) not returned this run` +
+    ` (${unseen.length - fromSettling} actionable, ${fromSettling} settling)` +
+    (deferred > 0 ? ` — ${deferred} more next run` : ''));
+
+  const reconcileStartedAt = Date.now();
+  let reconciled = 0;
+
+  for (let i = 0; i < unseen.length; i += 50) {
+    const chunk = unseen.slice(i, i + 50);
+    try {
+      const resp = await tiktokService.getOrderDetail(accessToken, shopCipher, chunk);
+      const details = resp.orders || [];
+      const refreshed = details
+        .flatMap((o) => expandTikTokOrderToPackages(o))
+        .filter((row) => Boolean(row.status));
+
+      await upsertOrderRows(store.id, refreshed);
+      reconciled += details.length;
+    } catch (err) {
+      console.warn(`[sync] TikTok reconciliation chunk of ${chunk.length} failed: ${err.message}`);
+    }
+  }
+
+  console.log(`[sync] Reconciled ${reconciled}/${unseen.length} TikTok order(s) in ${secondsSince(reconcileStartedAt)}s`);
+  return reconciled;
+}
+
+/**
  * Sync a store and record the outcome on the store row.
  *
  * The result has to be persisted: when sync runs on the queue nobody is waiting
@@ -1048,6 +1378,9 @@ module.exports = {
   // Exported for testing: the package expansion is the one transformation here
   // that silently changes row counts, so it is worth exercising directly.
   expandShopeeOrderToPackages,
+  expandTikTokOrderToPackages,
+  mapTikTokStatus,
+  aggregateTikTokLineItems,
   // Exported for testing: reads a response shape the KB does not document, so
   // its tolerance for variation is worth pinning down.
   extractTrackingResults,

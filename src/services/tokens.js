@@ -45,6 +45,19 @@ const RECONNECT_SIGNATURES = [
   'invalid_access_token',
   'error_auth',
   'no refresh token available',
+  // TikTok Shop Open API v2 auth / revocation codes & phrases
+  '(105002)',
+  '(105004)',
+  '(105005)',
+  '(105006)',
+  '(105008)',
+  'refresh token is invalid',
+  'refresh token has expired',
+  'access token is invalid',
+  'access token has expired',
+  'authorization has expired',
+  'seller has revoked',
+  'auth code is invalid',
 ];
 
 function isReconnectError(message = '') {
@@ -89,15 +102,19 @@ async function performRefresh(tx, store) {
   const refreshToken = decrypt(store.refreshToken);
   let newAccessToken;
   let newRefreshToken;
+  let tokenExpiry;
 
   if (store.platform === 'SHOPEE') {
     const result = await shopeeService.refreshToken(refreshToken, store.shopId);
     newAccessToken = result.access_token;
     newRefreshToken = result.refresh_token;
+    const expiryHours = TOKEN_LIFETIME_HOURS.SHOPEE;
+    tokenExpiry = new Date(Date.now() + expiryHours * 60 * 60 * 1000);
   } else if (store.platform === 'TIKTOK') {
     const result = await tiktokService.refreshToken(refreshToken);
     newAccessToken = result.access_token;
     newRefreshToken = result.refresh_token;
+    tokenExpiry = tiktokService.computeTokenExpiry(result, TOKEN_LIFETIME_HOURS.TIKTOK);
   } else {
     throw new Error(`Store ${store.id}: unsupported platform ${store.platform} for token refresh`);
   }
@@ -106,10 +123,9 @@ async function performRefresh(tx, store) {
     throw new Error(`Store ${store.id}: refresh call returned no access_token`);
   }
 
-  const expiryHours = TOKEN_LIFETIME_HOURS[store.platform] || 4;
   const data = {
     accessToken: encrypt(newAccessToken),
-    tokenExpiry: new Date(Date.now() + expiryHours * 60 * 60 * 1000),
+    tokenExpiry,
     needsReconnect: false,
   };
 
@@ -123,7 +139,8 @@ async function performRefresh(tx, store) {
 
   await tx.store.update({ where: { id: store.id }, data });
 
-  console.log(`[token] Store ${store.id} (${store.platform}) refreshed — valid for ${expiryHours}h`);
+  const validHours = Math.max(0, Math.round((tokenExpiry.getTime() - Date.now()) / 3_600_000));
+  console.log(`[token] Store ${store.id} (${store.platform}) refreshed — valid for ~${validHours}h`);
   return newAccessToken;
 }
 
@@ -229,8 +246,39 @@ async function refreshExpiringTokens(thresholdMinutes = 90) {
   return { checked: stores.length, refreshed, failed };
 }
 
+/**
+ * Ensure a TikTok Shop store row has a populated `shopCipher`, looking it up
+ * via `GET /authorization/202309/shops` and persisting it when missing.
+ *
+ * @param {Object} store
+ * @param {string} accessToken
+ * @returns {Promise<string>}
+ */
+async function ensureTikTokShopCipher(store, accessToken) {
+  if (store.shopCipher) return store.shopCipher;
+
+  const shops = await tiktokService.getAuthorizedShops(accessToken);
+  const match = shops.find((s) => String(s.id) === String(store.shopId))
+    || (shops.length === 1 ? shops[0] : null);
+
+  if (!match || !match.cipher) {
+    throw new Error(
+      `Toko TikTok "${store.name}" (${store.shopId}) belum memiliki shop_cipher — hubungkan ulang toko melalui halaman Kelola Toko.`
+    );
+  }
+
+  const updateData = { shopCipher: match.cipher };
+  if ((!store.name || store.name === 'TikTok Shop') && match.name) {
+    updateData.name = match.name;
+  }
+  await prisma.store.update({ where: { id: store.id }, data: updateData });
+  store.shopCipher = match.cipher;
+  return match.cipher;
+}
+
 module.exports = {
   ensureFreshToken,
+  ensureTikTokShopCipher,
   refreshExpiringTokens,
   isReconnectError,
   minutesLeft,

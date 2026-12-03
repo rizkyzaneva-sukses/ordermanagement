@@ -2,232 +2,810 @@
 
 const crypto = require('crypto');
 
-class TiktokService {
-  constructor() {
-    this.appKey = process.env.TIKTOK_APP_KEY;
-    this.appSecret = process.env.TIKTOK_APP_SECRET;
-    this.baseUrl = 'https://open-api.tiktokglobalshop.com';
-  }
+/**
+ * TikTok Shop Open Platform API v2 (202309) Client for OrderPro
+ *
+ * Covers Phase 1 operations:
+ *   - OAuth 2.0 (authorize URL via service_id, token exchange, refresh rotation)
+ *   - Authorized shops lookup (shop_id + mandatory shop_cipher)
+ *   - Orders (cursor-paginated search, batch order detail)
+ *   - Fulfillment (package detail, handover time slots, ship package,
+ *     official shipping document / AWB PDF download, order tracking)
+ *
+ * Signature algorithm (API version 202309):
+ *   1. Take all query parameters EXCEPT `sign` and `access_token`.
+ *   2. Sort keys lexicographically and concatenate `key + value`.
+ *   3. Prepend request `path` (e.g. `/order/202309/orders/search`).
+ *   4. Append raw JSON body string (for POST/PUT/PATCH with JSON body).
+ *   5. Wrap with app_secret on both sides:
+ *        base = app_secret + path + sortedParams + rawBody + app_secret
+ *   6. Compute HMAC-SHA256(key = app_secret, data = base) as lowercase hex.
+ *
+ * Access token is sent via HTTP header `x-tts-access-token` and excluded from
+ * the signature. Auth token endpoints on `auth.tiktok-shops.com` are unsigned
+ * and never retried (auth codes and refresh tokens are single-use / rotating).
+ *
+ * Environment variables:
+ *   TIKTOK_APP_KEY     - App Key from TikTok Shop Partner Center
+ *   TIKTOK_APP_SECRET  - App Secret from TikTok Shop Partner Center
+ *   TIKTOK_SERVICE_ID  - Service / App ID for the official authorize URL
+ */
 
-  /**
-   * Generate HMAC-SHA256 signature for TikTok Open Platform API v2.
-   * Sign string format: app_key{key}path{path}timestamp{ts}
-   */
-  _sign(path, timestamp) {
-    const signString = `app_key${this.appKey}path${path}timestamp${timestamp}`;
-    return crypto.createHmac('sha256', this.appSecret).update(signString).digest('hex');
-  }
+const REQUEST_TIMEOUT_MS = 30_000;
+const BASE_RETRY_DELAY_MS = 500;
+const MAX_RETRY_BACKOFF_MS = 8_000;
+const MAX_RETRY_ATTEMPTS = 3;
 
-  /**
-   * Build full URL with mandatory auth query params (app_key, timestamp, sign)
-   * plus any extra params provided.
-   */
-  _buildUrl(path, params = {}) {
-    const timestamp = Math.floor(Date.now() / 1000);
-    const sign = this._sign(path, timestamp);
-    const url = new URL(`${this.baseUrl}${path}`);
-    url.searchParams.set('app_key', this.appKey);
-    url.searchParams.set('timestamp', String(timestamp));
-    url.searchParams.set('sign', sign);
-    for (const [k, v] of Object.entries(params)) {
-      if (v !== undefined && v !== null) {
-        url.searchParams.set(k, String(v));
-      }
-    }
-    return url.toString();
-  }
+/** Confirmed TikTok Shop rate-limit error codes (QPS / throttling). */
+const RATE_LIMIT_CODES = new Set([36009002, 36009004, 106008]);
+/** Transient platform error codes safe to retry on non-auth calls. */
+const TRANSIENT_CODES = new Set([36009001, 36009009, 106001, 500]);
 
-  /**
-   * Core HTTP request helper with authentication headers and error handling.
-   * @param {string} method - HTTP method
-   * @param {string} path   - API path (e.g. '/orders/search')
-   * @param {Object} params - Query parameters
-   * @param {Object|null} body - JSON body (for POST)
-   * @param {string} accessToken - Shop access token
-   * @returns {Promise<Object>} Parsed response data
-   */
-  async _request(method, path, params = {}, body = null, accessToken = '') {
-    const url = this._buildUrl(path, params);
-    const options = {
-      method,
-      headers: {
-        'Content-Type': 'application/json',
-        'x-tts-access-token': accessToken || ''
-      }
-    };
-    if (body && method !== 'GET') {
-      options.body = JSON.stringify(body);
-    }
-
-    console.error(`[TikTok API] ${method} ${path}`);
-    const response = await fetch(url, options);
-    const data = await response.json();
-
-    if (data.code !== 0 && data.code !== 20000) {
-      console.error(`[TikTok API Error] code=${data.code} message=${data.message} path=${path}`);
-      throw new Error(`TikTok API Error: ${data.code} - ${data.message}`);
-    }
-
-    return data.data || data;
-  }
-
-  // ─── OAuth ────────────────────────────────────────────────────────
-
-  /**
-   * Build the OAuth authorization URL the merchant must visit to grant access.
-   * @param {string} shopId     - Arbitrary state value (typically shop_id)
-   * @param {string} redirectUri - Your callback URL
-   * @returns {string}
-   */
-  getAuthUrl(shopId, redirectUri) {
-    const url = new URL('https://auth.tiktok-shops.com/authorize');
-    url.searchParams.set('app_key', this.appKey);
-    url.searchParams.set('state', shopId);
-    url.searchParams.set('redirect_uri', redirectUri);
-    console.error(`[TikTok OAuth] Auth URL generated for shop ${shopId}`);
-    return url.toString();
-  }
-
-  /**
-   * Exchange an authorization code for access + refresh tokens.
-   * @param {string} code - The code returned from the OAuth redirect
-   * @returns {Promise<Object>} { access_token, refresh_token, ... }
-   */
-  async getToken(code) {
-    console.error('[TikTok OAuth] Exchanging auth code for token');
-    return this._request('POST', '/authorization/token', {}, {
-      auth_code: code,
-      app_key: this.appKey,
-      app_secret: this.appSecret
-    });
-  }
-
-  /**
-   * Refresh an expired access token using a valid refresh token.
-   * @param {string} refreshToken
-   * @returns {Promise<Object>} { access_token, refresh_token, ... }
-   */
-  async refreshToken(refreshToken) {
-    console.error('[TikTok OAuth] Refreshing access token');
-    return this._request('POST', '/authorization/refresh', {}, {
-      refresh_token: refreshToken,
-      app_key: this.appKey,
-      app_secret: this.appSecret
-    });
-  }
-
-  // ─── Orders ───────────────────────────────────────────────────────
-
-  /**
-   * Search / list orders with filtering, sorting, and pagination.
-   * @param {string} accessToken
-   * @param {Object} options
-   * @param {number}  [options.pageSize=50]      - 1–100
-   * @param {string}  [options.pageToken='']      - Pagination cursor
-   * @param {string}  [options.sortBy='create_time']
-   * @param {string}  [options.sortOrder='DESC']
-   * @param {number}  [options.orderStatus]       - Status filter
-   * @param {number}  [options.createTimeFrom]    - Unix timestamp
-   * @param {number}  [options.createTimeTo]      - Unix timestamp
-   * @returns {Promise<Object>} { order_list, next_page_token, total_count }
-   */
-  async searchOrders(accessToken, options = {}) {
-    const params = {
-      page_size: Math.min(options.pageSize || 50, 100),
-      page_token: options.pageToken || '',
-      sort_by: options.sortBy || 'create_time',
-      sort_order: options.sortOrder || 'DESC'
-    };
-    if (options.orderStatus !== undefined) params.order_status = options.orderStatus;
-    if (options.createTimeFrom !== undefined) params.create_time_from = options.createTimeFrom;
-    if (options.createTimeTo !== undefined) params.create_time_to = options.createTimeTo;
-
-    console.error(`[TikTok Orders] Searching orders (page_size=${params.page_size})`);
-    return this._request('GET', '/orders/search', params, null, accessToken);
-  }
-
-  /**
-   * Get full details for up to 50 orders in one call.
-   * @param {string}   accessToken
-   * @param {string[]} orderIdList - Array of order IDs (max 50)
-   * @returns {Promise<Object>} { order_list }
-   */
-  async getOrderDetail(accessToken, orderIdList) {
-    if (!Array.isArray(orderIdList) || orderIdList.length === 0) {
-      throw new Error('order_id_list must be a non-empty array');
-    }
-    if (orderIdList.length > 50) {
-      throw new Error('order_id_list supports a maximum of 50 IDs per request');
-    }
-    console.error(`[TikTok Orders] Fetching details for ${orderIdList.length} order(s)`);
-    return this._request('POST', '/orders/detail/query', {}, {
-      order_ids: orderIdList
-    }, accessToken);
-  }
-
-  // ─── Fulfillment / Shipping ───────────────────────────────────────
-
-  /**
-   * Retrieve shipping labels for the given orders.
-   * @param {string}   accessToken
-   * @param {string[]} orderIdList - Array of order IDs
-   * @returns {Promise<Object>} Label data / download URLs
-   */
-  async getShippingLabel(accessToken, orderIdList) {
-    if (!Array.isArray(orderIdList) || orderIdList.length === 0) {
-      throw new Error('order_id_list must be a non-empty array');
-    }
-    console.error(`[TikTok Fulfillment] Getting shipping label(s) for ${orderIdList.length} order(s)`);
-    return this._request('GET', '/fulfillment/shipping_label', {
-      order_ids: orderIdList.join(',')
-    }, null, accessToken);
-  }
-
-  /**
-   * Create / generate a new shipping label (air waybill) for orders.
-   * @param {string}   accessToken
-   * @param {string[]} orderIdList - Array of order IDs
-   * @returns {Promise<Object>} Created label data
-   */
-  async createShippingLabel(accessToken, orderIdList) {
-    if (!Array.isArray(orderIdList) || orderIdList.length === 0) {
-      throw new Error('order_id_list must be a non-empty array');
-    }
-    console.error(`[TikTok Fulfillment] Creating shipping label(s) for ${orderIdList.length} order(s)`);
-    return this._request('POST', '/fulfillment/shipping_label/create', {}, {
-      order_ids: orderIdList
-    }, accessToken);
-  }
-
-  /**
-   * Mark an order as shipped with tracking information.
-   * @param {string} accessToken
-   * @param {string} orderId
-   * @param {string} trackingNumber
-   * @param {string} shippingProviderId
-   * @returns {Promise<Object>}
-   */
-  async shipOrder(accessToken, orderId, trackingNumber, shippingProviderId) {
-    if (!orderId || !trackingNumber || !shippingProviderId) {
-      throw new Error('orderId, trackingNumber, and shippingProviderId are all required');
-    }
-    console.error(`[TikTok Fulfillment] Shipping order ${orderId} (tracking=${trackingNumber})`);
-    return this._request('POST', '/fulfillment/order_ship', {}, {
-      order_id: orderId,
-      tracking_number: trackingNumber,
-      shipping_provider_id: shippingProviderId
-    }, accessToken);
-  }
-
-  /**
-   * List available shipping providers / carriers.
-   * @param {string} accessToken
-   * @returns {Promise<Object>} { shipping_provider_list }
-   */
-  async getShippingProviders(accessToken) {
-    console.error('[TikTok Fulfillment] Fetching shipping providers');
-    return this._request('GET', '/fulfillment/shipping_provider/list', {}, null, accessToken);
+class TikTokApiError extends Error {
+  constructor(message, { code = null, requestId = null, httpStatus = null, path = null, tiktokMessage = null } = {}) {
+    super(message);
+    this.name = 'TikTokApiError';
+    this.code = code;
+    this.requestId = requestId;
+    this.httpStatus = httpStatus;
+    this.path = path;
+    this.tiktokMessage = tiktokMessage;
   }
 }
 
-module.exports = new TiktokService();
+class TikTokRateLimitError extends TikTokApiError {
+  constructor(message, details = {}) {
+    super(message, details);
+    this.name = 'TikTokRateLimitError';
+    this.retryAfterMs = details.retryAfterMs || null;
+  }
+}
+
+/**
+ * Safely parse numeric amounts returned by TikTok Shop APIs.
+ *
+ * TikTok commonly encodes prices as strings ("150000"), nested objects
+ * ({ amount: "150000", currency: "IDR" }), or "-" for absent fields.
+ * `Number("-")` evaluates to NaN, so every numeric read is guarded here.
+ *
+ * @param {unknown} value
+ * @returns {number}
+ */
+function parseNumericAmount(value) {
+  if (value === null || value === undefined) return 0;
+  if (typeof value === 'object') {
+    if ('amount' in value) return parseNumericAmount(value.amount);
+    return 0;
+  }
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : 0;
+  }
+  const str = String(value).trim();
+  if (!str || str === '-' || str === '--') return 0;
+  const num = Number(str);
+  return Number.isFinite(num) ? num : 0;
+}
+
+/**
+ * Compute a `Date` for token expiry from TikTok's token payload.
+ *
+ * TikTok Shop v2 (`auth.tiktok-shops.com/api/v2/token/get` & `/refresh`)
+ * returns `access_token_expire_in` as a **Unix epoch timestamp in seconds**
+ * (e.g. `1765000000`), whereas some legacy/mocked shapes pass a relative TTL
+ * duration in seconds (`expire_in` / `expires_in`). Values above 1e9 are
+ * treated as Unix epoch seconds; smaller positive values as relative seconds.
+ *
+ * @param {Object|null|undefined} tokenData
+ * @param {number} [fallbackHours=24]
+ * @param {number} [nowMs=Date.now()]
+ * @returns {Date}
+ */
+function computeTokenExpiry(tokenData, fallbackHours = 24, nowMs = Date.now()) {
+  const candidates = [
+    tokenData?.access_token_expire_in,
+    tokenData?.expire_in,
+    tokenData?.expires_in,
+  ];
+
+  for (const raw of candidates) {
+    if (raw === null || raw === undefined || raw === '') continue;
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n <= 0) continue;
+    // Unix epoch timestamp in seconds (> year 2001) vs relative TTL in seconds
+    if (n > 1_000_000_000) {
+      return new Date(n * 1000);
+    }
+    return new Date(nowMs + n * 1000);
+  }
+
+  return new Date(nowMs + fallbackHours * 60 * 60 * 1000);
+}
+
+/**
+ * Compute the TikTok Shop Open API v2 (202309) HMAC-SHA256 request signature.
+ *
+ * @param {Object} input
+ * @param {string} input.appSecret
+ * @param {string} input.path - API path starting with `/`
+ * @param {Object} [input.queryParams={}] - Query parameters (sign & access_token excluded)
+ * @param {string} [input.rawBody=''] - Exact serialized JSON body (empty for GET/multipart)
+ * @returns {string} Lowercase hex HMAC-SHA256 digest
+ */
+function buildSignature({ appSecret, path, queryParams = {}, rawBody = '' }) {
+  const keys = Object.keys(queryParams)
+    .filter((k) => k !== 'sign' && k !== 'access_token')
+    .filter((k) => queryParams[k] !== undefined && queryParams[k] !== null && queryParams[k] !== '')
+    .sort();
+
+  let paramStr = '';
+  for (const k of keys) {
+    paramStr += `${k}${String(queryParams[k])}`;
+  }
+
+  const bodyStr = typeof rawBody === 'string' ? rawBody : '';
+  const signBase = `${appSecret}${path}${paramStr}${bodyStr}${appSecret}`;
+  return crypto.createHmac('sha256', appSecret).update(signBase).digest('hex');
+}
+
+/**
+ * Detect downloaded shipping document format from bytes and Content-Type.
+ *
+ * @param {Buffer} buffer
+ * @param {string} [contentType='']
+ * @returns {'pdf'|'zip'|'html'|'unknown'}
+ */
+function detectDocumentFormat(buffer, contentType = '') {
+  if (buffer && buffer.length >= 4) {
+    const head4 = buffer.subarray(0, 4).toString('latin1');
+    if (head4 === '%PDF') return 'pdf';
+    if (buffer[0] === 0x50 && buffer[1] === 0x4b && buffer[2] === 0x03 && buffer[3] === 0x04) {
+      return 'zip';
+    }
+    const headText = buffer.subarray(0, 64).toString('utf8').trimStart().toLowerCase();
+    if (headText.startsWith('<!doctype html') || headText.startsWith('<html')) {
+      return 'html';
+    }
+  }
+  const ct = String(contentType).toLowerCase();
+  if (ct.includes('pdf')) return 'pdf';
+  if (ct.includes('zip')) return 'zip';
+  if (ct.includes('html')) return 'html';
+  return 'unknown';
+}
+
+function isRateLimitCodeOrMessage(code, message = '') {
+  if (code !== null && RATE_LIMIT_CODES.has(Number(code))) return true;
+  return /rate\s*limit|too\s*many\s*request|throttl|qps\s*limit/i.test(String(message));
+}
+
+function parseRetryAfterMs(headerVal) {
+  if (!headerVal) return null;
+  const seconds = Number(headerVal);
+  if (Number.isFinite(seconds) && seconds > 0) return Math.min(seconds * 1000, MAX_RETRY_BACKOFF_MS);
+  const ts = Date.parse(headerVal);
+  if (!Number.isNaN(ts)) {
+    const delta = ts - Date.now();
+    if (delta > 0) return Math.min(delta, MAX_RETRY_BACKOFF_MS);
+  }
+  return null;
+}
+
+class TiktokService {
+  constructor(opts = {}) {
+    this._overrideAppKey = opts.appKey;
+    this._overrideAppSecret = opts.appSecret;
+    this._overrideServiceId = opts.serviceId;
+    this.baseUrl = opts.baseUrl || 'https://open-api.tiktokglobalshop.com';
+    this.authBaseUrl = opts.authBaseUrl || 'https://auth.tiktok-shops.com';
+    this.authorizeUrl = opts.authorizeUrl || 'https://services.tiktokshop.com/open/authorize';
+    this._fetch = opts.fetch || globalThis.fetch;
+  }
+
+  get appKey() {
+    return (this._overrideAppKey ?? process.env.TIKTOK_APP_KEY ?? '').trim();
+  }
+
+  get appSecret() {
+    return (this._overrideAppSecret ?? process.env.TIKTOK_APP_SECRET ?? '').trim();
+  }
+
+  get serviceId() {
+    return (this._overrideServiceId ?? process.env.TIKTOK_SERVICE_ID ?? '').trim();
+  }
+
+  _requireCredentials() {
+    if (!this.appKey || !this.appSecret) {
+      throw new Error(
+        'Kredensial TikTok Shop belum dikonfigurasi di server (TIKTOK_APP_KEY / TIKTOK_APP_SECRET)'
+      );
+    }
+  }
+
+  /**
+   * Generate HMAC-SHA256 signature for TikTok Shop Open API v2 (202309).
+   */
+  _sign(path, queryParams = {}, rawBody = '') {
+    return buildSignature({
+      appSecret: this.appSecret,
+      path,
+      queryParams,
+      rawBody,
+    });
+  }
+
+  /**
+   * Build signed request URL for Open API v2 calls on `open-api.tiktokglobalshop.com`.
+   */
+  _buildUrl(path, params = {}, rawBody = '', timestamp = Math.floor(Date.now() / 1000)) {
+    this._requireCredentials();
+
+    const queryParams = {
+      app_key: this.appKey,
+      timestamp: String(timestamp),
+    };
+
+    for (const [k, v] of Object.entries(params)) {
+      if (v === undefined || v === null || v === '') continue;
+      queryParams[k] = String(v);
+    }
+
+    const sign = this._sign(path, queryParams, rawBody);
+    const url = new URL(`${this.baseUrl}${path}`);
+    for (const [k, v] of Object.entries(queryParams)) {
+      url.searchParams.set(k, v);
+    }
+    url.searchParams.set('sign', sign);
+    return url.toString();
+  }
+
+  /**
+   * Execute an HTTP call with a hard timeout so hung sockets cannot wedge the API/worker.
+   */
+  async _fetchWithTimeout(url, options = {}) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    try {
+      return await this._fetch(url, { ...options, signal: controller.signal });
+    } catch (err) {
+      if (err?.name === 'AbortError') {
+        const timeoutErr = new Error(`TikTok Shop API request timed out after ${REQUEST_TIMEOUT_MS}ms`);
+        timeoutErr.isTransient = true;
+        throw timeoutErr;
+      }
+      err.isTransient = true;
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Execute a signed TikTok Shop Open API v2 (202309) request.
+   *
+   * Retries ONLY transient network errors, HTTP 429/5xx, and confirmed
+   * rate-limit / transient platform error codes. Never swallows `code !== 0`.
+   *
+   * @param {string} method - HTTP method ('GET' | 'POST' | 'PUT' | 'DELETE')
+   * @param {string} path   - API path (e.g. '/order/202309/orders/search')
+   * @param {Object} [opts={}]
+   * @param {Object} [opts.params={}]      - Query parameters (excluding sign)
+   * @param {Object|null} [opts.body=null] - JSON request body (for POST/PUT)
+   * @param {string} [opts.accessToken=''] - Value for `x-tts-access-token` header
+   * @param {string} [opts.shopCipher='']  - Required on shop-scoped v202309 endpoints
+   * @returns {Promise<Object>} The `data` payload from TikTok's JSON response
+   */
+  async _request(method, path, { params = {}, body = null, accessToken = '', shopCipher = '' } = {}) {
+    this._requireCredentials();
+
+    const upperMethod = method.toUpperCase();
+    const queryParams = { ...params };
+    if (shopCipher) {
+      queryParams.shop_cipher = String(shopCipher);
+    }
+
+    const hasBody = upperMethod !== 'GET' && upperMethod !== 'HEAD';
+    const rawBody = hasBody ? JSON.stringify(body ?? {}) : '';
+
+    const backoffMs = (attempt) => {
+      const base = Math.min(BASE_RETRY_DELAY_MS * Math.pow(2, attempt - 1), MAX_RETRY_BACKOFF_MS);
+      return Math.round(base * (0.5 + Math.random() * 0.5));
+    };
+
+    let lastError;
+    for (let attempt = 1; attempt <= MAX_RETRY_ATTEMPTS; attempt++) {
+      // Re-sign on every attempt so the timestamp stays fresh
+      const url = this._buildUrl(path, queryParams, rawBody);
+      const headers = {
+        'Content-Type': 'application/json',
+      };
+      if (accessToken) {
+        headers['x-tts-access-token'] = accessToken;
+      }
+
+      const fetchOpts = { method: upperMethod, headers };
+      if (hasBody) {
+        fetchOpts.body = rawBody;
+      }
+
+      try {
+        console.error(`[TikTok API] ${upperMethod} ${path}${attempt > 1 ? ` (attempt ${attempt})` : ''}`);
+        const response = await this._fetchWithTimeout(url, fetchOpts);
+        const rawText = await response.text();
+
+        let data;
+        try {
+          data = rawText ? JSON.parse(rawText) : {};
+        } catch {
+          const parseErr = new TikTokApiError(
+            `TikTok API non-JSON response (HTTP ${response.status}) on ${path}: ${rawText.slice(0, 200)}`,
+            { httpStatus: response.status, path }
+          );
+          if (response.status >= 500 || response.status === 429) {
+            parseErr.isTransient = true;
+          }
+          throw parseErr;
+        }
+
+        const code = data?.code !== undefined ? Number(data.code) : null;
+        const message = data?.message || response.statusText || 'Unknown error';
+        const requestId = data?.request_id || null;
+
+        if (response.status === 429 || isRateLimitCodeOrMessage(code, message)) {
+          const retryAfterMs = parseRetryAfterMs(response.headers?.get?.('retry-after'));
+          throw new TikTokRateLimitError(
+            `TikTok API Rate Limit (${code ?? response.status}): ${message}${requestId ? ` [req=${requestId}]` : ''}`,
+            { code, requestId, httpStatus: response.status, path, tiktokMessage: message, retryAfterMs }
+          );
+        }
+
+        if (!response.ok || code !== 0) {
+          const err = new TikTokApiError(
+            `TikTok API Error (${code ?? response.status}): ${message}${requestId ? ` [req=${requestId}]` : ''}`,
+            { code, requestId, httpStatus: response.status, path, tiktokMessage: message }
+          );
+          if (response.status >= 500 || (code !== null && TRANSIENT_CODES.has(code))) {
+            err.isTransient = true;
+          }
+          throw err;
+        }
+
+        return data.data ?? {};
+      } catch (err) {
+        lastError = err;
+        const canRetry = attempt < MAX_RETRY_ATTEMPTS && (err instanceof TikTokRateLimitError || err.isTransient === true);
+        if (!canRetry) throw err;
+
+        const delay = (err instanceof TikTokRateLimitError && err.retryAfterMs)
+          ? err.retryAfterMs
+          : backoffMs(attempt);
+        console.warn(`[TikTok API] Retrying ${upperMethod} ${path} in ${delay}ms after: ${err.message}`);
+        await new Promise((resolve) => setTimeout(resolve, delay));
+      }
+    }
+
+    throw lastError;
+  }
+
+  /**
+   * Call an unsigned auth endpoint on `auth.tiktok-shops.com`.
+   *
+   * Deliberately never retries: auth codes are single-use and refresh tokens
+   * rotate on use, so replaying after a lost response can burn the session.
+   */
+  async _authRequest(path, params = {}) {
+    this._requireCredentials();
+
+    const url = new URL(`${this.authBaseUrl}${path}`);
+    url.searchParams.set('app_key', this.appKey);
+    url.searchParams.set('app_secret', this.appSecret);
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== null && v !== '') {
+        url.searchParams.set(k, String(v));
+      }
+    }
+
+    console.error(`[TikTok Auth] GET ${path}`);
+    const response = await this._fetchWithTimeout(url.toString(), { method: 'GET' });
+    const rawText = await response.text();
+
+    let data;
+    try {
+      data = rawText ? JSON.parse(rawText) : {};
+    } catch {
+      throw new TikTokApiError(
+        `TikTok Auth non-JSON response (HTTP ${response.status}): ${rawText.slice(0, 200)}`,
+        { httpStatus: response.status, path }
+      );
+    }
+
+    const code = data?.code !== undefined ? Number(data.code) : null;
+    const message = data?.message || response.statusText || 'Unknown auth error';
+    const requestId = data?.request_id || null;
+
+    if (!response.ok || code !== 0) {
+      throw new TikTokApiError(
+        `TikTok Auth Error (${code ?? response.status}): ${message}${requestId ? ` [req=${requestId}]` : ''}`,
+        { code, requestId, httpStatus: response.status, path, tiktokMessage: message }
+      );
+    }
+
+    return data.data ?? {};
+  }
+
+  // ─── OAuth ──────────────────────────────────────────────────────────────────
+
+  /**
+   * Build the official TikTok Shop Seller authorization URL (Indonesia / Global).
+   *
+   * Uses `https://services.tiktokshop.com/open/authorize?service_id=<SERVICE_ID>`.
+   * Redirect URI is configured in TikTok Shop Partner Center rather than
+   * overridden via query params.
+   *
+   * @param {string} [state=''] - Optional opaque state value
+   * @returns {string}
+   */
+  getAuthUrl(state = '') {
+    this._requireCredentials();
+    if (!this.serviceId) {
+      throw new Error(
+        'TIKTOK_SERVICE_ID belum dikonfigurasi di server (isi dengan ID aplikasi/layanan dari TikTok Shop Partner Center)'
+      );
+    }
+
+    const url = new URL(this.authorizeUrl);
+    url.searchParams.set('service_id', this.serviceId);
+    if (state) {
+      url.searchParams.set('state', String(state));
+    }
+    return url.toString();
+  }
+
+  /**
+   * Exchange an OAuth `code` from the callback for access + refresh tokens.
+   *
+   * @param {string} authCode
+   * @returns {Promise<Object>} { access_token, access_token_expire_in, refresh_token, refresh_token_expire_in, open_id, seller_name, ... }
+   */
+  async getToken(authCode) {
+    if (!authCode) throw new Error('TikTok auth_code is required');
+    return this._authRequest('/api/v2/token/get', {
+      auth_code: authCode,
+      grant_type: 'authorized_code',
+    });
+  }
+
+  /**
+   * Refresh an expiring access token using the stored refresh token.
+   * Note: TikTok rotates the refresh token on every call — callers MUST
+   * persist the newly returned `refresh_token`.
+   *
+   * @param {string} refreshToken
+   * @returns {Promise<Object>}
+   */
+  async refreshToken(refreshToken) {
+    if (!refreshToken) throw new Error('TikTok refresh_token is required');
+    return this._authRequest('/api/v2/token/refresh', {
+      refresh_token: refreshToken,
+      grant_type: 'refresh_token',
+    });
+  }
+
+  // ─── Shops ──────────────────────────────────────────────────────────────────
+
+  /**
+   * List all shops authorized under this access token (`GET /authorization/202309/shops`).
+   *
+   * Every shop entry carries its `id` (string) and `cipher` (`shop_cipher`),
+   * which is mandatory for all subsequent shop-level v202309 calls.
+   *
+   * @param {string} accessToken
+   * @returns {Promise<Array<{ id: string, cipher: string, name: string, region: string|null, code: string|null, sellerType: string|null }>>}
+   */
+  async getAuthorizedShops(accessToken) {
+    const data = await this._request('GET', '/authorization/202309/shops', { accessToken });
+    const rawShops = Array.isArray(data.shops) ? data.shops : [];
+    return rawShops
+      .filter((s) => s && s.id)
+      .map((s) => ({
+        id: String(s.id),
+        cipher: String(s.cipher || ''),
+        name: s.name || `TikTok Shop ${s.id}`,
+        region: s.region || null,
+        code: s.code || null,
+        sellerType: s.seller_type || null,
+      }));
+  }
+
+  // ─── Orders (202309) ────────────────────────────────────────────────────────
+
+  /**
+   * Search orders for a shop (`POST /order/202309/orders/search`).
+   *
+   * Per v202309 spec, `page_size`, `page_token`, `sort_field`, and `sort_order`
+   * are QUERY parameters, while filter criteria go in the JSON request body.
+   *
+   * @param {string} accessToken
+   * @param {string} shopCipher
+   * @param {Object} [options={}]
+   * @returns {Promise<{ orders: Array, totalCount: number, nextPageToken: string|null }>}
+   */
+  async searchOrders(accessToken, shopCipher, options = {}) {
+    if (!shopCipher) throw new Error('TikTok shop_cipher is required to search orders');
+
+    const pageSize = Math.min(100, Math.max(1, Number(options.pageSize) || 50));
+    const params = {
+      page_size: pageSize,
+    };
+    if (options.pageToken) params.page_token = String(options.pageToken);
+    if (options.sortField) params.sort_field = String(options.sortField);
+    if (options.sortOrder) params.sort_order = String(options.sortOrder);
+
+    const body = {};
+    if (options.orderStatus) body.order_status = String(options.orderStatus);
+    if (options.createTimeGe !== undefined) body.create_time_ge = Number(options.createTimeGe);
+    if (options.createTimeLt !== undefined) body.create_time_lt = Number(options.createTimeLt);
+    if (options.updateTimeGe !== undefined) body.update_time_ge = Number(options.updateTimeGe);
+    if (options.updateTimeLt !== undefined) body.update_time_lt = Number(options.updateTimeLt);
+    if (options.isBuyerRequestCancel !== undefined) {
+      body.is_buyer_request_cancel = Boolean(options.isBuyerRequestCancel);
+    }
+
+    const data = await this._request('POST', '/order/202309/orders/search', {
+      params,
+      body,
+      accessToken,
+      shopCipher,
+    });
+
+    return {
+      orders: Array.isArray(data.orders) ? data.orders : [],
+      totalCount: Number(data.total_count) || 0,
+      nextPageToken: data.next_page_token || null,
+    };
+  }
+
+  /**
+   * Follow cursor pagination through `searchOrders` until all pages are fetched.
+   *
+   * @param {string} accessToken
+   * @param {string} shopCipher
+   * @param {Object} [options={}]
+   * @param {number} [options.maxPages=200]
+   * @returns {Promise<Array>}
+   */
+  async getAllOrders(accessToken, shopCipher, options = {}) {
+    const maxPages = options.maxPages || 200;
+    const all = [];
+    const seenTokens = new Set();
+    let pageToken = null;
+
+    for (let page = 0; page < maxPages; page++) {
+      const resp = await this.searchOrders(accessToken, shopCipher, {
+        ...options,
+        pageSize: options.pageSize || 100,
+        pageToken: pageToken || undefined,
+      });
+
+      all.push(...resp.orders);
+
+      if (!resp.nextPageToken || seenTokens.has(resp.nextPageToken)) {
+        break;
+      }
+      seenTokens.add(resp.nextPageToken);
+      pageToken = resp.nextPageToken;
+    }
+
+    return all;
+  }
+
+  /**
+   * Retrieve detailed order objects for 1..N order IDs (`GET /order/202309/orders`).
+   * Automatically splits into chunks of 50 (TikTok's per-call limit).
+   *
+   * @param {string} accessToken
+   * @param {string} shopCipher
+   * @param {string[]} orderIds
+   * @returns {Promise<{ orders: Array }>}
+   */
+  async getOrderDetail(accessToken, shopCipher, orderIds = []) {
+    if (!shopCipher) throw new Error('TikTok shop_cipher is required to get order detail');
+    const cleanIds = [...new Set((orderIds || []).map((id) => String(id)).filter(Boolean))];
+    if (cleanIds.length === 0) return { orders: [] };
+
+    const orders = [];
+    for (let i = 0; i < cleanIds.length; i += 50) {
+      const chunk = cleanIds.slice(i, i + 50);
+      const data = await this._request('GET', '/order/202309/orders', {
+        params: { ids: chunk.join(',') },
+        accessToken,
+        shopCipher,
+      });
+      if (Array.isArray(data.orders)) {
+        orders.push(...data.orders);
+      }
+    }
+
+    return { orders };
+  }
+
+  // ─── Fulfillment & Shipping Documents (202309) ──────────────────────────────
+
+  /**
+   * Get package details (`GET /fulfillment/202309/packages/{package_id}`).
+   */
+  async getPackageDetail(accessToken, shopCipher, packageId) {
+    if (!shopCipher) throw new Error('TikTok shop_cipher is required');
+    if (!packageId) throw new Error('TikTok package_id is required');
+    return this._request('GET', `/fulfillment/202309/packages/${encodeURIComponent(String(packageId))}`, {
+      accessToken,
+      shopCipher,
+    });
+  }
+
+  /**
+   * Get available handover methods & pickup time slots for a package
+   * (`GET /fulfillment/202309/packages/{package_id}/handover_time_slots`).
+   */
+  async getHandoverTimeSlots(accessToken, shopCipher, packageId) {
+    if (!shopCipher) throw new Error('TikTok shop_cipher is required');
+    if (!packageId) throw new Error('TikTok package_id is required');
+    const data = await this._request(
+      'GET',
+      `/fulfillment/202309/packages/${encodeURIComponent(String(packageId))}/handover_time_slots`,
+      { accessToken, shopCipher }
+    );
+    return {
+      canPickup: Boolean(data.can_pickup),
+      canDropOff: Boolean(data.can_drop_off),
+      canVanCollection: Boolean(data.can_van_collection),
+      dropOffPointUrl: data.drop_off_point_url || null,
+      pickupSlots: Array.isArray(data.pickup_slots) ? data.pickup_slots : [],
+    };
+  }
+
+  /**
+   * Arrange shipment for a package (`POST /fulfillment/202309/packages/{package_id}/ship`).
+   *
+   * Note for SEA / Indonesia: collection method can be configured at the
+   * warehouse level in Seller Center, so `handoverMethod` and `pickupSlot` are
+   * sent only when explicitly provided.
+   *
+   * @param {string} accessToken
+   * @param {string} shopCipher
+   * @param {string} packageId
+   * @param {Object} [options={}]
+   * @param {'PICKUP'|'DROP_OFF'} [options.handoverMethod]
+   * @param {{ start_time: number, end_time: number }} [options.pickupSlot]
+   * @param {{ tracking_number: string, shipping_provider_id: string }} [options.selfShipment]
+   */
+  async shipPackage(accessToken, shopCipher, packageId, options = {}) {
+    if (!shopCipher) throw new Error('TikTok shop_cipher is required');
+    if (!packageId) throw new Error('TikTok package_id is required');
+
+    const body = {};
+    if (options.handoverMethod) body.handover_method = String(options.handoverMethod);
+    if (options.pickupSlot && options.pickupSlot.start_time && options.pickupSlot.end_time) {
+      body.pickup_slot = {
+        start_time: Number(options.pickupSlot.start_time),
+        end_time: Number(options.pickupSlot.end_time),
+      };
+    }
+    if (options.selfShipment) {
+      body.self_shipment = options.selfShipment;
+    }
+
+    return this._request(
+      'POST',
+      `/fulfillment/202309/packages/${encodeURIComponent(String(packageId))}/ship`,
+      { body, accessToken, shopCipher }
+    );
+  }
+
+  /**
+   * Request the official shipping document URL for a package
+   * (`GET /fulfillment/202309/packages/{package_id}/shipping_documents`).
+   *
+   * @param {string} accessToken
+   * @param {string} shopCipher
+   * @param {string} packageId
+   * @param {Object} [options={}]
+   * @returns {Promise<{ docUrl: string|null, trackingNumber: string|null, raw: Object }>}
+   */
+  async getShippingDocument(accessToken, shopCipher, packageId, options = {}) {
+    if (!shopCipher) throw new Error('TikTok shop_cipher is required');
+    if (!packageId) throw new Error('TikTok package_id is required');
+
+    const documentType = options.documentType || 'SHIPPING_LABEL';
+    const documentSize = options.documentSize || 'A6';
+    const documentFormat = options.documentFormat || 'PDF';
+
+    const data = await this._request(
+      'GET',
+      `/fulfillment/202309/packages/${encodeURIComponent(String(packageId))}/shipping_documents`,
+      {
+        params: {
+          document_type: documentType,
+          document_size: documentSize,
+          document_format: documentFormat,
+        },
+        accessToken,
+        shopCipher,
+      }
+    );
+
+    return {
+      docUrl: data.doc_url || null,
+      trackingNumber: data.tracking_number || null,
+      documentType,
+      raw: data,
+    };
+  }
+
+  /**
+   * Fetch and download the official shipping label binary (PDF) for one package.
+   *
+   * @param {string} accessToken
+   * @param {string} shopCipher
+   * @param {string} packageId
+   * @param {Object} [options={}]
+   * @returns {Promise<{ buffer: Buffer, format: string, documentType: string, trackingNumber: string|null, docUrl: string }>}
+   */
+  async fetchShippingDocument(accessToken, shopCipher, packageId, options = {}) {
+    const info = await this.getShippingDocument(accessToken, shopCipher, packageId, options);
+    if (!info.docUrl) {
+      throw new TikTokApiError(
+        `TikTok Shop tidak mengembalikan doc_url untuk paket ${packageId}`,
+        { path: `/fulfillment/202309/packages/${packageId}/shipping_documents` }
+      );
+    }
+
+    const res = await this._fetchWithTimeout(info.docUrl, { method: 'GET' });
+    if (!res.ok) {
+      throw new TikTokApiError(
+        `Gagal mengunduh file resi TikTok (HTTP ${res.status}) untuk paket ${packageId}`,
+        { httpStatus: res.status }
+      );
+    }
+
+    const buffer = Buffer.from(await res.arrayBuffer());
+    const contentType = res.headers?.get?.('content-type') || '';
+    const format = detectDocumentFormat(buffer, contentType);
+
+    return {
+      buffer,
+      format,
+      documentType: info.documentType,
+      trackingNumber: info.trackingNumber,
+      docUrl: info.docUrl,
+    };
+  }
+
+  /**
+   * Get 3PL tracking events for an order
+   * (`GET /fulfillment/202309/orders/{order_id}/tracking`).
+   */
+  async getOrderTracking(accessToken, shopCipher, orderId) {
+    if (!shopCipher) throw new Error('TikTok shop_cipher is required');
+    if (!orderId) throw new Error('TikTok order_id is required');
+
+    const data = await this._request(
+      'GET',
+      `/fulfillment/202309/orders/${encodeURIComponent(String(orderId))}/tracking`,
+      { accessToken, shopCipher }
+    );
+    return {
+      tracking: Array.isArray(data.tracking) ? data.tracking : [],
+    };
+  }
+}
+
+const instance = new TiktokService();
+
+module.exports = instance;
+module.exports.TiktokService = TiktokService;
+module.exports.TikTokApiError = TikTokApiError;
+module.exports.TikTokRateLimitError = TikTokRateLimitError;
+module.exports.buildSignature = buildSignature;
+module.exports.computeTokenExpiry = computeTokenExpiry;
+module.exports.parseNumericAmount = parseNumericAmount;
+module.exports.detectDocumentFormat = detectDocumentFormat;

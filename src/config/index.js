@@ -36,7 +36,10 @@ const config = {
   tiktok: {
     appKey: process.env.TIKTOK_APP_KEY || '',
     appSecret: process.env.TIKTOK_APP_SECRET || '',
+    serviceId: process.env.TIKTOK_SERVICE_ID || '',
     baseUrl: 'https://open-api.tiktokglobalshop.com',
+    authBaseUrl: 'https://auth.tiktok-shops.com',
+    authorizeUrl: 'https://services.tiktokshop.com/open/authorize',
   },
 
   upload: {

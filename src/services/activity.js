@@ -42,7 +42,7 @@ const ACTIONS = {
 
   // Cetak
   'POST /api/print/batch': 'Cetak resi (batch)',
-  'POST /api/print/awb': 'Unduh resi resmi Shopee',
+  'POST /api/print/awb': 'Unduh resi resmi',
   'POST /api/print/reprint': 'Cetak ulang resi',
 
   // Produk & stok
@@ -72,6 +72,7 @@ const ACTIONS = {
 
   // Admin
   'POST /api/stores/quick-connect': 'Sambungkan toko',
+  'POST /api/stores/tiktok/pending/:token/connect': 'Sambungkan toko TikTok',
   'POST /api/stores/': 'Tambah toko',
   'PATCH /api/stores/:id': 'Ubah toko',
   'DELETE /api/stores/:id': 'Hapus toko',

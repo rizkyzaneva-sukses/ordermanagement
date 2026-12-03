@@ -19,7 +19,15 @@ const { PDFDocument } = require('pdf-lib');
 
 const prisma        = require('../prisma/client.js');
 const shopeeService = require('./shopee.js');
-const { ensureFreshToken, expandShopeeOrderToPackages, mapWithConcurrency, CALL_CONCURRENCY } = require('./syncDirect.js');
+const tiktokService = require('./tiktok.js');
+const {
+  ensureFreshToken,
+  expandShopeeOrderToPackages,
+  expandTikTokOrderToPackages,
+  mapWithConcurrency,
+  CALL_CONCURRENCY,
+} = require('./syncDirect.js');
+const { ensureTikTokShopCipher } = require('./tokens.js');
 const { isDropoffOnlyCourier, modePreferenceFor } = require('../utils/couriers.js');
 
 const config = require('../config/index.js');
@@ -65,13 +73,48 @@ function fail(statusCode, message) {
   return err;
 }
 
+function assertShopeeOnly(store, actionName) {
+  if (store?.platform !== 'SHOPEE') {
+    throw fail(400, `${actionName} saat ini hanya tersedia untuk toko Shopee (toko ini: ${store?.platform || 'unknown'})`);
+  }
+}
+
+/** Format a TikTok pickup slot Unix range (seconds) into a readable WIB label. */
+function formatTikTokSlot(startSec, endSec) {
+  try {
+    const start = new Date(Number(startSec) * 1000);
+    const end = new Date(Number(endSec) * 1000);
+    const dateStr = start.toLocaleDateString('id-ID', {
+      day: '2-digit',
+      month: 'short',
+      timeZone: 'Asia/Jakarta',
+    });
+    const t1 = start.toLocaleTimeString('id-ID', {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+      timeZone: 'Asia/Jakarta',
+    });
+    const t2 = end.toLocaleTimeString('id-ID', {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+      timeZone: 'Asia/Jakarta',
+    });
+    return `${dateStr}, ${t1}–${t2} WIB`;
+  } catch {
+    return `${startSec}–${endSec}`;
+  }
+}
+
 // ── Context loading ───────────────────────────────────────────────────────────
 
 /**
  * Load an order row together with its store and a guaranteed-fresh token.
+ * For TikTok stores, also ensures `shopCipher` is populated.
  *
- * @param {string} orderRowId - Local Order.id (not the Shopee order_sn)
- * @returns {Promise<{ order: Object, store: Object, accessToken: string }>}
+ * @param {string} orderRowId - Local Order.id (not the marketplace order_sn)
+ * @returns {Promise<{ order: Object, store: Object, accessToken: string, shopCipher: string|null }>}
  */
 async function loadContext(orderRowId) {
   const order = await prisma.order.findUnique({
@@ -81,22 +124,56 @@ async function loadContext(orderRowId) {
 
   if (!order) throw fail(404, 'Order not found');
   if (!order.store) throw fail(500, `Order ${orderRowId} has no store attached`);
-  if (order.store.platform !== 'SHOPEE') {
-    throw fail(400, `Fulfillment actions are only supported for Shopee stores (this one is ${order.store.platform})`);
+  if (!['SHOPEE', 'TIKTOK'].includes(order.store.platform)) {
+    throw fail(400, `Fulfillment actions are only supported for Shopee and TikTok stores (this one is ${order.store.platform})`);
   }
 
   const accessToken = await ensureFreshToken(order.store);
-  return { order, store: order.store, accessToken };
+  const shopCipher = order.store.platform === 'TIKTOK'
+    ? await ensureTikTokShopCipher(order.store, accessToken)
+    : null;
+  return { order, store: order.store, accessToken, shopCipher };
 }
 
 /**
- * Re-read the authoritative order and package state from Shopee (KB Rule #1).
+ * Re-read the authoritative order and package state from the marketplace.
  *
  * @param {Object} ctx - From loadContext
- * @returns {Promise<{ orderStatus: string, logisticsStatus: string|null, trackingNumber: string|null, itemList: Array }>}
+ * @returns {Promise<{ orderStatus: string|null, logisticsStatus: string|null, isShipmentArranged: boolean|null, packageListEmpty: boolean, trackingNumber: string|null, packageId?: string|null, itemList: Array, packageCount: number, raw: Object }>}
  */
 async function fetchLiveState(ctx) {
-  const { order, store, accessToken } = ctx;
+  const { order, store, accessToken, shopCipher } = ctx;
+
+  if (store.platform === 'TIKTOK') {
+    const resp = await tiktokService.getOrderDetail(accessToken, shopCipher, [order.orderId]);
+    const detail = resp.orders?.[0];
+    if (!detail) {
+      throw fail(404, `TikTok Shop tidak menemukan pesanan ${order.orderId} di toko ini`);
+    }
+
+    const expanded = expandTikTokOrderToPackages(detail);
+    const matched = (order.packageNumber
+      ? expanded.find((r) => r.packageNumber === order.packageNumber)
+      : expanded[0]) || expanded[0];
+
+    const packageId = matched?.packageNumber || order.packageNumber || null;
+    const logisticsStatus = matched?.logisticsStatus || null;
+    const orderStatus = matched?.status || null;
+    const isShipmentArranged = orderStatus === 'PROCESSED' ||
+      (Boolean(logisticsStatus) && !AWB_TOO_EARLY.has(logisticsStatus));
+
+    return {
+      orderStatus,
+      logisticsStatus,
+      isShipmentArranged,
+      packageListEmpty: !packageId,
+      trackingNumber:   matched?.trackingNumber || null,
+      packageId,
+      itemList:         detail.line_items || [],
+      packageCount:     expanded.length,
+      raw:              detail,
+    };
+  }
 
   const resp = await shopeeService.getOrderDetail(accessToken, store.shopId, [order.orderId]);
   const detail = resp.response?.order_list?.[0];
@@ -272,6 +349,65 @@ async function syncRowFromLiveState(orderRowId, live, extra = {}) {
  * @returns {Promise<Object>}
  */
 async function fetchShippingParameters(ctx, live) {
+  if (ctx.store.platform === 'TIKTOK') {
+    const packageId = live.packageId || ctx.order.packageNumber;
+    let slotData = { canPickup: true, canDropOff: true, pickupSlots: [] };
+
+    if (packageId) {
+      try {
+        slotData = await tiktokService.getHandoverTimeSlots(ctx.accessToken, ctx.shopCipher, packageId);
+      } catch (err) {
+        // In SEA (including Indonesia), TikTok manages collection settings in
+        // Seller Center and handover_time_slots may return empty or refuse —
+        // falling back cleanly still lets shipPackage run.
+        console.warn(`[fulfillment] TikTok handover_time_slots unavailable for ${packageId}: ${err.message}`);
+      }
+    }
+
+    const available = [];
+    if (slotData.canPickup) available.push('pickup');
+    if (slotData.canDropOff) available.push('dropoff');
+    if (available.length === 0) available.push('pickup', 'dropoff');
+
+    const dropoffOnly = isDropoffOnlyCourier(ctx.order.shippingCourier);
+    const preference = modePreferenceFor(ctx.order.shippingCourier);
+    const suggestedMode = preference.find((m) => available.includes(m)) || available[0] || 'pickup';
+
+    const validSlots = (slotData.pickupSlots || [])
+      .filter((s) => s && s.avaliable !== false && s.available !== false && s.start_time && s.end_time);
+
+    const pickup = validSlots.length > 0
+      ? {
+        address_list: [{
+          address_id: 1,
+          address: 'Gudang TikTok Shop (Seller Center)',
+          city: '',
+          state: '',
+          time_slot_list: validSlots.map((s) => ({
+            pickup_time_id: `${s.start_time}:${s.end_time}`,
+            date: Number(s.start_time),
+            time_text: formatTikTokSlot(s.start_time, s.end_time),
+          })),
+        }],
+      }
+      : null;
+
+    return {
+      platform:           'TIKTOK',
+      orderStatus:        live.orderStatus,
+      logisticsStatus:    live.logisticsStatus,
+      availableModes:     available,
+      suggestedMode,
+      dropoffOnly,
+      pickupSlotOptional: validSlots.length === 0,
+      courier:            ctx.order.shippingCourier || null,
+      infoNeeded:         {},
+      pickup,
+      dropoff:            {},
+      slug:               null,
+    };
+  }
+
   const pkgNumber = await packageNumberForLogistics(ctx.order, live);
 
   const resp = await shopeeService.getShippingParameter(
@@ -324,36 +460,24 @@ async function getShippingOptions(orderRowId) {
   const ctx = await loadContext(orderRowId);
   const live = await fetchLiveState(ctx);
   await syncRowFromLiveState(orderRowId, live);
+  const platformName = ctx.store.platform === 'TIKTOK' ? 'TikTok Shop' : 'Shopee';
 
-  // The live state was already read above but went unchecked, so a package Shopee
-  // considers unshippable produced its raw rejection ("Shipping parameters can
-  // only be obtained when package is ready to be shipped") with no indication of
-  // which state was actually the problem. arrangeShipment guards on the same
-  // conditions; this is the read-only step that precedes it.
   if (live.orderStatus && !['READY_TO_SHIP', 'RETRY_SHIP'].includes(live.orderStatus)) {
     const hint = live.orderStatus === 'PROCESSED'
       ? ' — pengirimannya sudah diatur sebelumnya'
       : ' — pengiriman hanya bisa diatur saat READY_TO_SHIP atau RETRY_SHIP';
-    throw fail(409, `Pesanan berstatus ${live.orderStatus} di Shopee${hint}. Status di daftar sudah diperbarui.`);
+    throw fail(409, `Pesanan berstatus ${live.orderStatus} di ${platformName}${hint}. Status di daftar sudah diperbarui.`);
   }
 
   if (shipmentAlreadyArranged(live)) {
     throw fail(409, `Pengiriman paket ini sudah diatur sebelumnya (${live.logisticsStatus || 'is_shipment_arranged'}) — tidak perlu diatur ulang`);
   }
 
-  // Same LOGISTICS_READY rule as arrangeShipment, checked here so the dialog
-  // explains itself instead of opening a form Shopee will reject.
-  //
-  // The `live.logisticsStatus &&` short-circuit that used to guard this let a
-  // null status — package_list still empty, mid-allocation — through untouched,
-  // which is exactly the "order is being allocated" rejection Shopee's own
-  // ship_order diagnosis names. Fails closed now: no confirmed LOGISTICS_READY
-  // means not ready, whether Shopee said something else or said nothing at all.
   if (live.logisticsStatus !== 'LOGISTICS_READY') {
     const reason = live.packageListEmpty
-      ? 'Shopee belum melaporkan status paket ini — kemungkinan masih dialokasikan ke kurir'
+      ? `${platformName} belum melaporkan paket untuk pesanan ini — kemungkinan masih dalam penahanan (ON_HOLD) atau alokasi kurir`
       : `Paket belum siap dikirim (${live.logisticsStatus})`;
-    throw fail(409, `${reason} — tunggu sampai Shopee menandainya siap diatur`);
+    throw fail(409, `${reason} — tunggu sampai ${platformName} menandainya siap diatur`);
   }
 
   return fetchShippingParameters(ctx, live);
@@ -376,6 +500,7 @@ async function getShippingOptions(orderRowId) {
  */
 async function getRetryShippingOptions(orderRowId) {
   const ctx = await loadContext(orderRowId);
+  assertShopeeOnly(ctx.store, 'Penjadwalan ulang pickup');
   const live = await fetchLiveState(ctx);
   await syncRowFromLiveState(orderRowId, live);
 
@@ -409,6 +534,93 @@ async function arrangeShipment(orderRowId, options = {}) {
   const ctx = await loadContext(orderRowId);
   const live = await fetchLiveState(ctx);
   await syncRowFromLiveState(orderRowId, live);
+
+  // ── TikTok Shop v2 (202309) fulfillment path ────────────────────────────────
+  if (ctx.store.platform === 'TIKTOK') {
+    if (shipmentAlreadyArranged(live)) {
+      if (AWB_TOO_LATE.has(live.logisticsStatus)) {
+        throw fail(409, `Paket sudah melewati tahap pengaturan pengiriman (${live.logisticsStatus})`);
+      }
+      const updated = await syncRowFromLiveState(orderRowId, live);
+      return {
+        alreadyArranged: true,
+        logisticsStatus: live.logisticsStatus,
+        trackingNumber:  live.trackingNumber,
+        order:           updated,
+      };
+    }
+
+    if (live.orderStatus && !['READY_TO_SHIP', 'RETRY_SHIP'].includes(live.orderStatus)) {
+      throw fail(409, `Status pesanan di TikTok Shop adalah ${live.orderStatus}; hanya pesanan siap kirim (AWAITING_SHIPMENT) yang bisa diatur`);
+    }
+
+    if (live.logisticsStatus !== 'LOGISTICS_READY') {
+      throw fail(409, `Paket TikTok belum siap dikirim (${live.logisticsStatus || 'ON_HOLD'}) — tunggu hingga berstatus Siap Kirim`);
+    }
+
+    const packageId = live.packageId || ctx.order.packageNumber;
+    if (!packageId) {
+      throw fail(409, 'TikTok Shop belum membuat package_id untuk pesanan ini — coba sinkron ulang beberapa saat lagi');
+    }
+
+    const mode = options.mode || (isDropoffOnlyCourier(ctx.order.shippingCourier) ? 'dropoff' : 'pickup');
+    const handoverMethod = mode === 'dropoff' ? 'DROP_OFF' : mode === 'pickup' ? 'PICKUP' : undefined;
+
+    let pickupSlot;
+    const rawSlotId = options.modeData?.pickup_time_id;
+    if (handoverMethod === 'PICKUP' && typeof rawSlotId === 'string' && rawSlotId.includes(':')) {
+      const [startStr, endStr] = rawSlotId.split(':');
+      const startNum = Number(startStr);
+      const endNum = Number(endStr);
+      if (Number.isFinite(startNum) && Number.isFinite(endNum) && startNum > 0 && endNum > startNum) {
+        pickupSlot = { start_time: startNum, end_time: endNum };
+      }
+    }
+
+    try {
+      await tiktokService.shipPackage(ctx.accessToken, ctx.shopCipher, packageId, {
+        handoverMethod,
+        pickupSlot,
+      });
+    } catch (shipErr) {
+      // In SEA (including Indonesia), TikTok deprecated handover_method on some
+      // shipping profiles in favour of warehouse-level Seller Center settings.
+      // If rejected for handover_method/pickup_slot, retry once with empty body.
+      const msg = String(shipErr.message || '');
+      if ((handoverMethod || pickupSlot) && /handover|pickup_slot|collection|invalid param/i.test(msg)) {
+        console.warn(`[fulfillment] TikTok shipPackage rejected handover params (${msg}); retrying with Seller Center default`);
+        await tiktokService.shipPackage(ctx.accessToken, ctx.shopCipher, packageId, {});
+      } else {
+        throw shipErr;
+      }
+    }
+
+    // Re-read tracking number once the shipment is arranged (best-effort)
+    let trackingNumber = live.trackingNumber || ctx.order.trackingNumber || null;
+    if (pollTracking) {
+      try {
+        const after = await fetchLiveState(ctx);
+        if (after.trackingNumber) trackingNumber = after.trackingNumber;
+      } catch (err) {
+        console.warn(`[fulfillment] Could not re-read TikTok tracking after ship for ${ctx.order.orderId}: ${err.message}`);
+      }
+    }
+
+    const updated = await prisma.order.update({
+      where: { id: orderRowId },
+      data: {
+        status:          'PROCESSED',
+        logisticsStatus: 'LOGISTICS_REQUEST_CREATED',
+        packageNumber:   packageId,
+        trackingNumber:  trackingNumber || ctx.order.trackingNumber,
+        processedAt:     new Date(),
+        ...(options.userId ? { processedById: options.userId } : {}),
+      },
+    });
+
+    console.log(`[fulfillment] Shipped TikTok ${ctx.order.orderId} pkg=${packageId} mode=${mode} tracking=${trackingNumber || '(pending)'}`);
+    return { alreadyArranged: false, mode, trackingNumber, order: updated };
+  }
 
   const pkgNumber = await packageNumberForLogistics(ctx.order, live);
 
@@ -592,16 +804,18 @@ async function getMassShippingOptions(orderRowIds) {
     groups.push(options
       ? {
         ...group,
-        availableModes: options.availableModes,
-        suggestedMode:  options.suggestedMode,
+        platform:           options.platform || 'SHOPEE',
+        pickupSlotOptional: Boolean(options.pickupSlotOptional),
+        availableModes:     options.availableModes,
+        suggestedMode:      options.suggestedMode,
         // Taken from the group's own courier rather than the sampled order, so
         // it holds even when that one order could not be read.
-        dropoffOnly:    isDropoffOnlyCourier(group.courier),
-        infoNeeded:     options.infoNeeded,
-        pickup:         options.pickup,
-        dropoff:        options.dropoff,
+        dropoffOnly:        isDropoffOnlyCourier(group.courier),
+        infoNeeded:         options.infoNeeded,
+        pickup:             options.pickup,
+        dropoff:            options.dropoff,
         ...(answeredWithNothing
-          ? { error: 'Shopee tidak menawarkan cara pengiriman apa pun untuk kurir ini — atur lewat Seller Centre' }
+          ? { error: 'Platform tidak menawarkan cara pengiriman apa pun untuk kurir ini — atur lewat Seller Centre' }
           : {}),
       }
       : {
@@ -677,9 +891,9 @@ async function massArrangeShipment(orderRowIds, options = {}) {
 
   const byId = new Map(rows.map((r) => [r.id, r]));
 
-  const foreign = rows.filter((r) => r.store.platform !== 'SHOPEE');
+  const foreign = rows.filter((r) => !['SHOPEE', 'TIKTOK'].includes(r.store.platform));
   if (foreign.length > 0) {
-    throw fail(400, `Mass ship is only supported for Shopee stores (found ${foreign[0].store.platform})`);
+    throw fail(400, `Mass ship is only supported for Shopee and TikTok stores (found ${foreign[0].store.platform})`);
   }
 
   // The single-store rule is gone: it guarded a shared pickup address that no
@@ -736,6 +950,7 @@ async function massArrangeShipment(orderRowIds, options = {}) {
  */
 async function retryShipment(orderRowId, { addressId, pickupTimeId } = {}) {
   const ctx = await loadContext(orderRowId);
+  assertShopeeOnly(ctx.store, 'Penjadwalan ulang pickup');
   const live = await fetchLiveState(ctx);
   await syncRowFromLiveState(orderRowId, live);
 
@@ -915,7 +1130,15 @@ const MAX_SPLIT_PACKAGES = 5;
  * rows have to be re-derived rather than patched. Rows that no longer exist
  * upstream are removed, except any that carry print history.
  */
-async function resyncOrderPackages(store, orderSn, accessToken) {
+async function resyncOrderPackages(store, orderSn, accessToken, shopCipher = null) {
+  if (store.platform === 'TIKTOK') {
+    const cipher = shopCipher || await ensureTikTokShopCipher(store, accessToken);
+    const resp = await tiktokService.getOrderDetail(accessToken, cipher, [orderSn]);
+    const detail = resp.orders?.[0];
+    if (!detail) return { created: 0, updated: 0, removed: 0 };
+    return applyOrderDetail(store, detail);
+  }
+
   const resp = await shopeeService.getOrderDetail(accessToken, store.shopId, [orderSn]);
   const detail = resp.response?.order_list?.[0];
   if (!detail) return { created: 0, updated: 0, removed: 0 };
@@ -926,19 +1149,16 @@ async function resyncOrderPackages(store, orderSn, accessToken) {
 /**
  * Write one already-fetched order detail onto its local package rows.
  *
- * Split out from the fetch so a bulk sync can pay for one `get_order_detail`
- * per fifty orders instead of one per order — Shopee accepts fifty order_sns in
- * a single call, and a fifty-call loop for a selection the operator ticked in
- * one gesture is exactly the kind of volume this integration has been warned
- * about before.
- *
  * @param {Object} store
- * @param {Object} detail - One entry from get_order_detail's order_list
+ * @param {Object} detail - Entry from Shopee get_order_detail or TikTok /order/202309/orders
  * @returns {Promise<{created: number, updated: number, removed: number}>}
  */
 async function applyOrderDetail(store, detail) {
-  const orderSn = detail.order_sn;
-  const rows = expandShopeeOrderToPackages(detail);
+  const isTikTok = store.platform === 'TIKTOK';
+  const orderSn = isTikTok ? String(detail.id || detail.order_id) : detail.order_sn;
+  const rows = isTikTok
+    ? expandTikTokOrderToPackages(detail)
+    : expandShopeeOrderToPackages(detail);
   const existing = await prisma.order.findMany({ where: { storeId: store.id, orderId: orderSn } });
 
   let created = 0;
@@ -1033,7 +1253,7 @@ async function syncSingleOrder(orderRowId) {
   const ctx = await loadContext(orderRowId);
   const before = ctx.order;
 
-  const result = await resyncOrderPackages(ctx.store, ctx.order.orderId, ctx.accessToken);
+  const result = await resyncOrderPackages(ctx.store, ctx.order.orderId, ctx.accessToken, ctx.shopCipher);
 
   // get_order_detail reports the waybill only once the 3PL has issued one, and
   // for a split order it belongs to a specific package (KB §9). Chased here so
@@ -1123,7 +1343,7 @@ async function massSyncOrders(orderRowIds) {
 
   const byStore = new Map();
   for (const row of rows) {
-    if (row.store?.platform !== 'SHOPEE') continue;
+    if (!['SHOPEE', 'TIKTOK'].includes(row.store?.platform)) continue;
     if (!byStore.has(row.storeId)) byStore.set(row.storeId, { store: row.store, orderSns: new Set() });
     byStore.get(row.storeId).orderSns.add(row.orderId);
   }
@@ -1135,8 +1355,12 @@ async function massSyncOrders(orderRowIds) {
 
   for (const { store, orderSns } of byStore.values()) {
     let accessToken;
+    let shopCipher = null;
     try {
       accessToken = await ensureFreshToken(store);
+      if (store.platform === 'TIKTOK') {
+        shopCipher = await ensureTikTokShopCipher(store, accessToken);
+      }
     } catch (err) {
       failed.push({ store: store.name, message: `Token toko bermasalah: ${err.message}` });
       continue;
@@ -1146,28 +1370,34 @@ async function massSyncOrders(orderRowIds) {
     for (let i = 0; i < list.length; i += 50) {
       const chunk = list.slice(i, i + 50);
       try {
-        const resp = await shopeeService.getOrderDetail(accessToken, store.shopId, chunk);
-        const details = resp.response?.order_list || [];
-        const returned = new Set(details.map((d) => d.order_sn));
+        let details = [];
+        if (store.platform === 'TIKTOK') {
+          const resp = await tiktokService.getOrderDetail(accessToken, shopCipher, chunk);
+          details = resp.orders || [];
+        } else {
+          const resp = await shopeeService.getOrderDetail(accessToken, store.shopId, chunk);
+          details = resp.response?.order_list || [];
+        }
 
-        // An order Shopee will not hand back is worth naming: it usually means
-        // the row is for a shop this token no longer covers, and silently
-        // counting it as synced would hide exactly that.
+        const idOf = (d) => (store.platform === 'TIKTOK' ? String(d.id || d.order_id) : d.order_sn);
+        const returned = new Set(details.map(idOf));
+
         for (const sn of chunk) if (!returned.has(sn)) missing.push(sn);
 
         for (const detail of details) {
           await applyOrderDetail(store, detail);
           synced++;
 
-          const before = statusBefore.get(detail.order_sn);
-          const after = detail.order_status;
+          const sn = idOf(detail);
+          const before = statusBefore.get(sn);
+          const after = store.platform === 'TIKTOK'
+            ? expandTikTokOrderToPackages(detail)[0]?.status
+            : detail.order_status;
           if (after && before && before !== after) {
-            changed.push({ orderId: detail.order_sn, from: before, to: after });
+            changed.push({ orderId: sn, from: before, to: after });
           }
         }
       } catch (err) {
-        // Best effort per chunk: one rejected batch must not discard the
-        // batches that already succeeded.
         console.warn(`[fulfillment] Mass sync chunk of ${chunk.length} failed for ${store.name}: ${err.message}`);
         failed.push({ store: store.name, count: chunk.length, message: err.message });
       }
@@ -1188,6 +1418,7 @@ async function massSyncOrders(orderRowIds) {
  */
 async function getSplitOptions(orderRowId) {
   const ctx = await loadContext(orderRowId);
+  assertShopeeOnly(ctx.store, 'Pecah pesanan');
   const live = await fetchLiveState(ctx);
   await syncRowFromLiveState(orderRowId, live);
 
@@ -1301,6 +1532,7 @@ function validateSplit(packages, allItems) {
  */
 async function splitOrder(orderRowId, packages) {
   const ctx = await loadContext(orderRowId);
+  assertShopeeOnly(ctx.store, 'Pecah pesanan');
   const live = await fetchLiveState(ctx);
   await syncRowFromLiveState(orderRowId, live);
 
@@ -1345,6 +1577,7 @@ async function splitOrder(orderRowId, packages) {
  */
 async function unsplitOrder(orderRowId) {
   const ctx = await loadContext(orderRowId);
+  assertShopeeOnly(ctx.store, 'Gabung paket');
   const live = await fetchLiveState(ctx);
   await syncRowFromLiveState(orderRowId, live);
 
@@ -1376,6 +1609,7 @@ async function unsplitOrder(orderRowId) {
  */
 async function cancelOrder(orderRowId, { reason, itemList } = {}) {
   const ctx = await loadContext(orderRowId);
+  assertShopeeOnly(ctx.store, 'Pembatalan pesanan');
   const live = await fetchLiveState(ctx);
   await syncRowFromLiveState(orderRowId, live);
 
@@ -1415,6 +1649,7 @@ async function cancelOrder(orderRowId, { reason, itemList } = {}) {
  */
 async function respondToCancellation(orderRowId, operation) {
   const ctx = await loadContext(orderRowId);
+  assertShopeeOnly(ctx.store, 'Tanggapi pembatalan buyer');
   const live = await fetchLiveState(ctx);
   await syncRowFromLiveState(orderRowId, live);
 
@@ -1449,6 +1684,33 @@ async function respondToCancellation(orderRowId, operation) {
  */
 async function refreshTracking(orderRowId) {
   const ctx = await loadContext(orderRowId);
+
+  if (ctx.store.platform === 'TIKTOK') {
+    const live = await fetchLiveState(ctx);
+    let trackingNumber = live.trackingNumber || null;
+
+    if (!trackingNumber && (live.packageId || ctx.order.packageNumber)) {
+      try {
+        const pkgDetail = await tiktokService.getPackageDetail(
+          ctx.accessToken,
+          ctx.shopCipher,
+          live.packageId || ctx.order.packageNumber
+        );
+        trackingNumber = pkgDetail?.tracking_number || null;
+      } catch (err) {
+        console.warn(`[fulfillment] TikTok getPackageDetail fallback failed: ${err.message}`);
+      }
+    }
+
+    const patch = {};
+    if (trackingNumber && trackingNumber !== ctx.order.trackingNumber) patch.trackingNumber = trackingNumber;
+    if (live.packageId && !ctx.order.packageNumber) patch.packageNumber = live.packageId;
+    if (Object.keys(patch).length > 0) {
+      await prisma.order.update({ where: { id: orderRowId }, data: patch });
+    }
+
+    return { trackingNumber };
+  }
 
   const resp = await shopeeService.getTrackingNumber(
     ctx.accessToken, ctx.store.shopId, ctx.order.orderId,
@@ -1522,6 +1784,19 @@ async function refreshTrackingMany(orderRowIds) {
  */
 async function getTrackingEvents(orderRowId) {
   const ctx = await loadContext(orderRowId);
+
+  if (ctx.store.platform === 'TIKTOK') {
+    const resp = await tiktokService.getOrderTracking(ctx.accessToken, ctx.shopCipher, ctx.order.orderId);
+    const events = (resp.tracking || []).map((ev) => ({
+      description:      ev.description || ev.status || '-',
+      update_time:      Number(ev.update_time_millis ? Math.floor(Number(ev.update_time_millis) / 1000) : ev.update_time) || 0,
+      logistics_status: ev.status || '',
+    }));
+    return {
+      currentStatus: events[0]?.logistics_status || ctx.order.logisticsStatus || null,
+      events,
+    };
+  }
 
   const resp = await shopeeService.getTrackingInfo(
     ctx.accessToken, ctx.store.shopId, ctx.order.orderId,
@@ -1668,10 +1943,16 @@ async function fetchAwb(orderRowIds, options = {}) {
     throw fail(404, 'Some orders were not found');
   }
 
-  const notShopee = rows.find(r => r.store.platform !== 'SHOPEE');
-  if (notShopee) {
-    throw fail(400, `Shopee AWBs are not available for ${notShopee.store.platform} stores`);
+  const unsupported = rows.find((r) => !['SHOPEE', 'TIKTOK'].includes(r.store.platform));
+  if (unsupported) {
+    throw fail(400, `AWB resmi belum tersedia untuk platform ${unsupported.store.platform}`);
   }
+
+  const platforms = [...new Set(rows.map((r) => r.store.platform))];
+  if (platforms.length > 1) {
+    throw fail(400, 'Unduhan AWB resmi tidak bisa mencampur Shopee dan TikTok dalam satu permintaan — cetak terpisah per platform');
+  }
+  const platform = platforms[0];
 
   const blocked = rows
     .map(r => ({ row: r, check: checkAwbPrintable(r, { shopeeIssued: true }) }))
@@ -1684,42 +1965,93 @@ async function fetchAwb(orderRowIds, options = {}) {
 
   // Keep the operator's selection order rather than whatever the DB returned
   const byId = new Map(rows.map(r => [r.id, r]));
-  const batches = planAwbBatches(orderRowIds.map(id => byId.get(id)));
+  const orderedRows = orderRowIds.map((id) => byId.get(id));
 
-  console.log(`[fulfillment] AWB for ${rows.length} package(s) in ${batches.length} request(s)`);
-
-  // One token per store, fetched once; a store whose token fails is recorded
-  // and its batches skipped instead of retried for every chunk.
+  // One token (and shopCipher for TikTok) per store
   const tokens = new Map();
   const tokenFor = async (store) => {
     if (!tokens.has(store.id)) tokens.set(store.id, ensureFreshToken(store));
     return tokens.get(store.id);
   };
 
-  // A few at a time: each batch spends most of its time waiting on Shopee to
-  // render, so running them one by one would push 300 packages past the
-  // browser's patience, while firing all at once invites rate limiting.
-  const results = await mapWithConcurrency(batches, CALL_CONCURRENCY, async (batch) => {
-    const store = batch.rows[0].store;
-    try {
-      const accessToken = await tokenFor(store);
-      const doc = await shopeeService.fetchShippingDocument(
-        accessToken,
-        store.shopId,
-        batch.rows.map(r => ({
-          orderSn:        r.orderId,
-          packageNumber:  r.packageNumber || undefined,
-          trackingNumber: r.trackingNumber || undefined,
-        })),
-        { shippingDocumentType: options.shippingDocumentType },
-      );
-      console.log(`[fulfillment] AWB ${store.name} channel ${batch.channelKey}: ${batch.rows.length} package(s) → ${doc.format}`);
-      return { batch, doc };
-    } catch (err) {
-      console.warn(`[fulfillment] AWB ${store.name} channel ${batch.channelKey} failed for ${batch.rows.length} package(s): ${err.message}`);
-      return { batch, error: err };
-    }
-  });
+  let results;
+  let batchCount;
+
+  if (platform === 'TIKTOK') {
+    const ciphers = new Map();
+    const cipherFor = async (store, accessToken) => {
+      if (!ciphers.has(store.id)) ciphers.set(store.id, ensureTikTokShopCipher(store, accessToken));
+      return ciphers.get(store.id);
+    };
+
+    batchCount = orderedRows.length;
+    console.log(`[fulfillment] TikTok AWB for ${orderedRows.length} package(s)`);
+
+    results = await mapWithConcurrency(orderedRows, CALL_CONCURRENCY, async (row) => {
+      const store = row.store;
+      const batch = { storeId: store.id, channelKey: row.packageNumber || row.orderId, rows: [row] };
+      try {
+        const accessToken = await tokenFor(store);
+        const shopCipher = await cipherFor(store, accessToken);
+
+        let packageId = row.packageNumber;
+        if (!packageId) {
+          const detailResp = await tiktokService.getOrderDetail(accessToken, shopCipher, [row.orderId]);
+          const expanded = detailResp.orders?.[0] ? expandTikTokOrderToPackages(detailResp.orders[0]) : [];
+          packageId = expanded[0]?.packageNumber || '';
+          if (packageId) {
+            await prisma.order.update({ where: { id: row.id }, data: { packageNumber: packageId } });
+          }
+        }
+        if (!packageId) {
+          throw new Error('package_id belum tersedia di TikTok Shop — coba sinkron ulang pesanan');
+        }
+
+        const doc = await tiktokService.fetchShippingDocument(accessToken, shopCipher, packageId, {
+          documentType: options.shippingDocumentType || 'SHIPPING_LABEL',
+          documentSize: 'A6',
+          documentFormat: 'PDF',
+        });
+
+        if (doc.trackingNumber && doc.trackingNumber !== row.trackingNumber) {
+          await prisma.order.update({ where: { id: row.id }, data: { trackingNumber: doc.trackingNumber } });
+        }
+
+        console.log(`[fulfillment] TikTok AWB ${store.name} pkg=${packageId} → ${doc.format}`);
+        return { batch, doc };
+      } catch (err) {
+        console.warn(`[fulfillment] TikTok AWB ${store.name} order=${row.orderId} failed: ${err.message}`);
+        return { batch, error: err };
+      }
+    });
+  } else {
+    const batches = planAwbBatches(orderedRows);
+    batchCount = batches.length;
+
+    console.log(`[fulfillment] AWB for ${rows.length} package(s) in ${batches.length} request(s)`);
+
+    results = await mapWithConcurrency(batches, CALL_CONCURRENCY, async (batch) => {
+      const store = batch.rows[0].store;
+      try {
+        const accessToken = await tokenFor(store);
+        const doc = await shopeeService.fetchShippingDocument(
+          accessToken,
+          store.shopId,
+          batch.rows.map(r => ({
+            orderSn:        r.orderId,
+            packageNumber:  r.packageNumber || undefined,
+            trackingNumber: r.trackingNumber || undefined,
+          })),
+          { shippingDocumentType: options.shippingDocumentType },
+        );
+        console.log(`[fulfillment] AWB ${store.name} channel ${batch.channelKey}: ${batch.rows.length} package(s) → ${doc.format}`);
+        return { batch, doc };
+      } catch (err) {
+        console.warn(`[fulfillment] AWB ${store.name} channel ${batch.channelKey} failed for ${batch.rows.length} package(s): ${err.message}`);
+        return { batch, error: err };
+      }
+    });
+  }
 
   const succeeded = results.filter(r => r.doc);
   const failed = results
@@ -1733,7 +2065,7 @@ async function fetchAwb(orderRowIds, options = {}) {
 
   if (succeeded.length === 0) {
     const detail = failed.map(f => `${f.store}: ${f.message}`).join('; ');
-    throw fail(502, `AWB Shopee gagal diunduh — ${detail}`);
+    throw fail(502, `AWB ${platform === 'TIKTOK' ? 'TikTok Shop' : 'Shopee'} gagal diunduh — ${detail}`);
   }
 
   const docs = succeeded.map(r => r.doc);
@@ -1755,9 +2087,9 @@ async function fetchAwb(orderRowIds, options = {}) {
     },
   });
 
-  console.log(`[fulfillment] Downloaded Shopee AWB for ${doneIds.length}/${rows.length} package(s) → ${filePath} (${doc.format})`);
+  console.log(`[fulfillment] Downloaded ${platform} AWB for ${doneIds.length}/${rows.length} package(s) → ${filePath} (${doc.format})`);
 
-  return { ...doc, filePath, orderRowIds: doneIds, failed, batchCount: batches.length };
+  return { ...doc, filePath, orderRowIds: doneIds, failed, batchCount };
 }
 
 /**

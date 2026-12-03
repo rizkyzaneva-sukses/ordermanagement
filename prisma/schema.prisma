@@ -36,6 +36,9 @@ model Store {
   name              String
   platform          String
   shopId            String
+  // TikTok Shop API v2 (202309) requires shop_cipher on every shop-scoped call.
+  // Returned by GET /authorization/202309/shops after OAuth. Null for Shopee.
+  shopCipher        String?
   accessToken       String
   refreshToken      String
   tokenExpiry       DateTime

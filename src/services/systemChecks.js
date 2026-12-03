@@ -95,6 +95,21 @@ const CHECKS = [
     run: async () => requireEnv(['SHOPEE_PARTNER_ID', 'SHOPEE_PARTNER_KEY']),
   },
   {
+    id: 'env-tiktok',
+    group: 'Konfigurasi',
+    name: 'Kredensial partner TikTok Shop terisi',
+    kind: 'baca',
+    run: async () => {
+      const names = ['TIKTOK_APP_KEY', 'TIKTOK_APP_SECRET', 'TIKTOK_SERVICE_ID'];
+      const missing = names.filter((n) => !process.env[n] || String(process.env[n]).trim() === '');
+      if (missing.length === 0) {
+        return { status: 'ok', detail: names.length + ' variabel TikTok Shop terisi' };
+      }
+      // Optional until the merchant enables TikTok Shop; warn rather than fail.
+      return { status: 'warn', detail: 'Belum diisi (opsional jika TikTok belum dipakai): ' + missing.join(', ') };
+    },
+  },
+  {
     id: 'business-offset',
     group: 'Konfigurasi',
     name: 'Zona waktu bisnis berbentuk benar',
@@ -151,7 +166,7 @@ const CHECKS = [
         select: { shipByDate: true, logisticsStatus: true, logisticsChannelId: true, packageNumber: true },
       });
       await prisma.store.findFirst({
-        select: { lastSyncCounts: true, lastSyncStatus: true, needsReconnect: true },
+        select: { lastSyncCounts: true, lastSyncStatus: true, needsReconnect: true, shopCipher: true },
       });
       return { status: 'ok', detail: 'Kolom terbaru pada Order dan Store terbaca' };
     },
@@ -253,6 +268,29 @@ const CHECKS = [
       return broken.length === 0
         ? { status: 'ok', detail: stores.length + ' toko, semuanya tidak perlu otorisasi ulang' }
         : { status: 'fail', detail: 'Perlu otorisasi ulang: ' + broken.map((s) => s.name).join(', ') };
+    },
+  },
+  {
+    id: 'tiktok-store-tokens',
+    group: 'TikTok Shop',
+    name: 'Token & cipher toko TikTok Shop masih sehat',
+    kind: 'baca',
+    run: async () => {
+      const stores = await prisma.store.findMany({
+        where: { isActive: true, platform: 'TIKTOK' },
+        select: { name: true, needsReconnect: true, shopCipher: true },
+      });
+      if (stores.length === 0) return { status: 'warn', detail: 'Belum ada toko TikTok Shop yang tersambung' };
+
+      const broken = stores.filter((s) => s.needsReconnect);
+      const missingCipher = stores.filter((s) => !s.shopCipher);
+      if (broken.length > 0) {
+        return { status: 'fail', detail: 'Perlu otorisasi ulang: ' + broken.map((s) => s.name).join(', ') };
+      }
+      if (missingCipher.length > 0) {
+        return { status: 'fail', detail: 'Belum punya shop_cipher (otorisasi ulang): ' + missingCipher.map((s) => s.name).join(', ') };
+      }
+      return { status: 'ok', detail: stores.length + ' toko TikTok Shop siap disinkron' };
     },
   },
 

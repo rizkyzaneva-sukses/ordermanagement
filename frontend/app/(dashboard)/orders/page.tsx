@@ -134,6 +134,8 @@ interface SyncStatus {
  */
 interface MassShipGroup {
   key: string
+  platform?: 'SHOPEE' | 'TIKTOK'
+  pickupSlotOptional?: boolean
   storeId: string
   storeName: string
   courier: string
@@ -950,7 +952,7 @@ export default function OrdersPage() {
     (order.status === 'RETRY_SHIP' || order.logisticsStatus === 'LOGISTICS_PICKUP_RETRY')
 
   const isShippable = (order: Order) => {
-    if (order.platform !== 'SHOPEE') return false
+    if (order.platform !== 'SHOPEE' && order.platform !== 'TIKTOK') return false
     if (!['READY_TO_SHIP', 'RETRY_SHIP'].includes(order.status)) return false
     // A retry belongs to the other button, not this one.
     if (isRetryable(order)) return false
@@ -980,8 +982,9 @@ export default function OrdersPage() {
     if (order.printed) {
       return `Sudah dicetak dan resinya tidak bisa dicetak ulang lagi${pkg ? ` (${pkg})` : ''}.`
     }
-    if (order.status === 'READY_TO_SHIP' && order.platform === 'SHOPEE') {
-      return `Shopee belum mengizinkan atur pengiriman — ${pkg || 'status paket belum diketahui'}. Coba "Sinkron pesanan" di menu Aksi baris ini.`
+    if (order.status === 'READY_TO_SHIP' && (order.platform === 'SHOPEE' || order.platform === 'TIKTOK')) {
+      const platformName = order.platform === 'TIKTOK' ? 'TikTok Shop' : 'Shopee'
+      return `${platformName} belum mengizinkan atur pengiriman — ${pkg || 'status paket belum diketahui'}. Coba "Sinkron pesanan" di menu Aksi baris ini.`
     }
     if (order.status === 'PROCESSED' && !order.trackingNumber) {
       return 'Pengiriman sudah diatur, tapi nomor resi belum terbit dari kurir. Tunggu sebentar lalu Sinkron.'
@@ -1030,16 +1033,19 @@ export default function OrdersPage() {
 
   const shippableSelected = selectedOrders.filter(isShippable)
   const retrySelected = selectedOrders.filter(isRetryable)
-  // Any Shopee row can be re-read, whatever its status — a selection is worth
-  // refreshing precisely when the operator suspects it is behind.
-  const syncSelected = selectedOrders.filter((o) => o.platform === 'SHOPEE')
+  // Any Shopee or TikTok row can be re-read, whatever its status — a selection
+  // is worth refreshing precisely when the operator suspects it is behind.
+  const syncSelected = selectedOrders.filter((o) => o.platform === 'SHOPEE' || o.platform === 'TIKTOK')
   const awbSelected = selectedOrders.filter((o) => o.platform === 'SHOPEE' && isPrintable(o))
-  // Shopee takes 50 packages from one shop per request; the backend splits a
-  // bigger or multi-shop selection itself, up to this many per click.
+  const tiktokAwbSelected = selectedOrders.filter((o) => o.platform === 'TIKTOK' && isPrintable(o))
+  // Shopee takes 50 packages from one shop per request; TikTok fetches per package.
+  // The backend splits & merges into a single PDF up to this limit per click.
   const AWB_MAX_PER_DOWNLOAD = 300
   const awbTooMany = awbSelected.length > AWB_MAX_PER_DOWNLOAD
-  const awbReprints = awbSelected.filter((o) => o.printed)
-  const [reprintConfirmOpen, setReprintConfirmOpen] = useState(false)
+  const tiktokAwbTooMany = tiktokAwbSelected.length > AWB_MAX_PER_DOWNLOAD
+  const [reprintConfirmPlatform, setReprintConfirmPlatform] = useState<'SHOPEE' | 'TIKTOK' | null>(null)
+  const reprintTargetOrders = reprintConfirmPlatform === 'TIKTOK' ? tiktokAwbSelected : awbSelected
+  const reprintTargetReprints = reprintTargetOrders.filter((o) => o.printed)
 
   const handlePrint = (platformFilter: string) => {
     const ids = selectedOrders
@@ -1129,12 +1135,13 @@ export default function OrdersPage() {
     .filter((g) => g.availableModes.length > 0 && keptIds(g.orderRowIds).length > 0)
   const blockedGroups = (massShipOptions?.groups || []).filter((g) => g.availableModes.length === 0)
 
-  // Only a pickup needs an address and a slot, and only for its own courier.
-  // Demanding them across the board is what made "antar ke counter"
-  // unselectable, and one courier's missing slot must not block the others.
+  // Only a pickup needs an address and a slot, and only when the platform
+  // requires selecting one (TikTok SEA may use warehouse Seller Center defaults).
   const incompleteGroups = shippableGroups.filter((g) => {
     const choice = massChoices[g.key]
-    return choice?.mode === 'pickup' && (!choice.addressId || !choice.pickupTimeId)
+    if (choice?.mode !== 'pickup') return false
+    if (g.pickupSlotOptional && !(g.pickup?.address_list?.length)) return false
+    return !choice.addressId || !choice.pickupTimeId
   })
 
   const setChoice = (key: string, patch: Partial<MassShipChoice>) =>
@@ -1154,11 +1161,12 @@ export default function OrdersPage() {
     }
     const batches = shippableGroups.map((g) => {
       const choice = massChoices[g.key]
+      const hasPickupSchedule = choice.mode === 'pickup' && choice.addressId && choice.pickupTimeId
       return {
         ids: keptIds(g.orderRowIds),
         mode: choice.mode,
-        // Drop-off takes an empty object unless the channel asks for more (KB §5.1)
-        modeData: choice.mode === 'pickup'
+        // Drop-off (and TikTok SEA auto-collection pickup) takes an empty object
+        modeData: hasPickupSchedule
           ? { address_id: choice.addressId, pickup_time_id: choice.pickupTimeId }
           : {},
       }
@@ -1412,27 +1420,27 @@ export default function OrdersPage() {
     }
   }
 
-  const handleDownloadAwb = async () => {
-    if (awbSelected.length === 0) return
+  const handleDownloadAwb = async (platform: 'SHOPEE' | 'TIKTOK' = 'SHOPEE', confirmed = false) => {
+    const targetOrders = platform === 'TIKTOK' ? tiktokAwbSelected : awbSelected
+    if (targetOrders.length === 0) return
+    const targetReprints = targetOrders.filter((o) => o.printed)
     // A reprint puts a second label with the same tracking number into the
     // warehouse; stuck on the wrong parcel it ships the wrong goods. Worth one
     // deliberate click before it happens.
-    if (awbReprints.length > 0 && !reprintConfirmOpen) {
-      setReprintConfirmOpen(true)
+    if (targetReprints.length > 0 && !confirmed) {
+      setReprintConfirmPlatform(platform)
       return
     }
-    setReprintConfirmOpen(false)
+    setReprintConfirmPlatform(null)
     setBulkBusy(true)
     setBulkMessage(null)
+    const platformLabel = platform === 'TIKTOK' ? 'TikTok Shop' : 'Shopee'
     try {
-      const res = await api.post('/print/awb', { ids: awbSelected.map((o) => o.id) }, {
+      const res = await api.post('/print/awb', { ids: targetOrders.map((o) => o.id) }, {
         responseType: 'blob',
-        // Every 50 packages is its own render on Shopee's side, so a full
-        // selection can outlast the client-wide 90s safety net.
         timeout: 300_000,
       })
 
-      // Shopee decides the format — pdf, html or zip (KB §7.2)
       const disposition = res.headers?.['content-disposition'] || ''
       const suggested = /filename="([^"]+)"/.exec(disposition)?.[1]
       const blob = res.data as Blob
@@ -1440,13 +1448,13 @@ export default function OrdersPage() {
       const url = window.URL.createObjectURL(blob)
       const link = document.createElement('a')
       link.href = url
-      link.download = suggested || `awb-${Date.now()}`
+      link.download = suggested || `awb-${platform.toLowerCase()}-${Date.now()}`
       document.body.appendChild(link)
       link.click()
       link.remove()
       window.URL.revokeObjectURL(url)
 
-      const downloaded = Number(res.headers?.['x-awb-count']) || awbSelected.length
+      const downloaded = Number(res.headers?.['x-awb-count']) || targetOrders.length
       let failed: { store: string; orderIds: string[]; rowIds: string[]; message: string }[] = []
       try {
         const raw = res.headers?.['x-awb-failed']
@@ -1459,14 +1467,14 @@ export default function OrdersPage() {
         const failedIds = new Set(failed.flatMap((f) => f.rowIds))
         setBulkMessage({
           type: 'error',
-          text: `AWB untuk ${downloaded} paket berhasil diunduh, tapi ${failedIds.size} paket gagal: ${
+          text: `AWB ${platformLabel} untuk ${downloaded} paket berhasil diunduh, tapi ${failedIds.size} paket gagal: ${
             failed.map((f) => `${f.store} — ${f.orderIds.join(', ')} (${f.message})`).join('; ')
           }. Pesanan yang gagal tetap terpilih, klik lagi untuk mencoba ulang.`,
         })
         // Keep only the ones that still need a label, so a retry is one click
         setSelected(failedIds)
       } else {
-        setBulkMessage({ type: 'success', text: `AWB Shopee untuk ${downloaded} paket berhasil diunduh.` })
+        setBulkMessage({ type: 'success', text: `AWB ${platformLabel} untuk ${downloaded} paket berhasil diunduh.` })
         setSelected(new Set())
       }
       await fetchOrders()
@@ -2454,20 +2462,20 @@ export default function OrdersPage() {
           </div>
         )}
 
-        {reprintConfirmOpen && (
+        {reprintConfirmPlatform && (
           <div
             className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
-            onClick={() => setReprintConfirmOpen(false)}
+            onClick={() => setReprintConfirmPlatform(null)}
           >
             <div className="card w-full max-w-md p-5 space-y-3" onClick={(e) => e.stopPropagation()}>
               <div className="flex items-start justify-between gap-4">
                 <h3 className="font-semibold text-gray-900 dark:text-slate-100">Cetak ulang resi?</h3>
-                <button onClick={() => setReprintConfirmOpen(false)} className="btn-ghost p-1">
+                <button onClick={() => setReprintConfirmPlatform(null)} className="btn-ghost p-1">
                   <X className="w-4 h-4" />
                 </button>
               </div>
               <p className="text-sm text-gray-700 dark:text-slate-300">
-                <span className="font-semibold">{awbReprints.length}</span> dari {awbSelected.length} pesanan
+                <span className="font-semibold">{reprintTargetReprints.length}</span> dari {reprintTargetOrders.length} pesanan
                 ini <span className="font-semibold">sudah pernah dicetak</span>. Nomor resinya tetap sama.
               </p>
               <div className="rounded-lg bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 px-3 py-2 text-sm text-amber-800 dark:text-amber-200">
@@ -2475,10 +2483,13 @@ export default function OrdersPage() {
                 bisa tertempel di paket yang salah.
               </div>
               <div className="flex justify-end gap-2 pt-1">
-                <button onClick={() => setReprintConfirmOpen(false)} className="btn-secondary">Batal</button>
-                <button onClick={handleDownloadAwb} className="btn bg-shopee text-white hover:bg-orange-600">
+                <button onClick={() => setReprintConfirmPlatform(null)} className="btn-secondary">Batal</button>
+                <button
+                  onClick={() => handleDownloadAwb(reprintConfirmPlatform, true)}
+                  className={`btn text-white ${reprintConfirmPlatform === 'TIKTOK' ? 'bg-tiktok hover:bg-gray-800' : 'bg-shopee hover:bg-orange-600'}`}
+                >
                   <Printer className="w-4 h-4" />
-                  Ya, cetak {awbSelected.length} resi
+                  Ya, cetak {reprintTargetOrders.length} resi
                 </button>
               </div>
             </div>
@@ -2614,44 +2625,50 @@ export default function OrdersPage() {
                         )}
 
                         {choice.mode === 'pickup' && (
-                          <div className="grid sm:grid-cols-2 gap-2">
-                            <select
-                              className="input text-sm"
-                              aria-label={`Alamat penjemputan ${group.courier}`}
-                              value={choice.addressId ?? ''}
-                              disabled={bulkBusy}
-                              onChange={(e) => {
-                                const id = Number(e.target.value)
-                                const addr = addresses.find((a) => a.address_id === id)
-                                setChoice(group.key, {
-                                  addressId: id,
-                                  pickupTimeId: addr?.time_slot_list?.[0]?.pickup_time_id || '',
-                                })
-                              }}
-                            >
-                              {addresses.map((a) => (
-                                <option key={a.address_id} value={a.address_id}>
-                                  {[a.address, a.city, a.state].filter(Boolean).join(', ') || `Alamat #${a.address_id}`}
-                                </option>
-                              ))}
-                            </select>
+                          addresses.length === 0 && group.pickupSlotOptional ? (
+                            <p className="rounded-md bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs text-slate-600 dark:text-slate-300">
+                              TikTok Shop menggunakan alamat & jadwal penjemputan default dari Seller Center.
+                            </p>
+                          ) : (
+                            <div className="grid sm:grid-cols-2 gap-2">
+                              <select
+                                className="input text-sm"
+                                aria-label={`Alamat penjemputan ${group.courier}`}
+                                value={choice.addressId ?? ''}
+                                disabled={bulkBusy}
+                                onChange={(e) => {
+                                  const id = Number(e.target.value)
+                                  const addr = addresses.find((a) => a.address_id === id)
+                                  setChoice(group.key, {
+                                    addressId: id,
+                                    pickupTimeId: addr?.time_slot_list?.[0]?.pickup_time_id || '',
+                                  })
+                                }}
+                              >
+                                {addresses.map((a) => (
+                                  <option key={a.address_id} value={a.address_id}>
+                                    {[a.address, a.city, a.state].filter(Boolean).join(', ') || `Alamat #${a.address_id}`}
+                                  </option>
+                                ))}
+                              </select>
 
-                            <select
-                              className="input text-sm"
-                              aria-label={`Slot waktu ${group.courier}`}
-                              value={choice.pickupTimeId}
-                              disabled={bulkBusy || slots.length === 0}
-                              onChange={(e) => setChoice(group.key, { pickupTimeId: e.target.value })}
-                            >
-                              {slots.length === 0 && <option value="">Tidak ada slot tersedia</option>}
-                              {slots.map((slot) => (
-                                <option key={slot.pickup_time_id} value={slot.pickup_time_id}>
-                                  {slot.time_text ||
-                                    (slot.date ? new Date(slot.date * 1000).toLocaleString('id-ID') : slot.pickup_time_id)}
-                                </option>
-                              ))}
-                            </select>
-                          </div>
+                              <select
+                                className="input text-sm"
+                                aria-label={`Slot waktu ${group.courier}`}
+                                value={choice.pickupTimeId}
+                                disabled={bulkBusy || slots.length === 0}
+                                onChange={(e) => setChoice(group.key, { pickupTimeId: e.target.value })}
+                              >
+                                {slots.length === 0 && <option value="">Tidak ada slot tersedia</option>}
+                                {slots.map((slot) => (
+                                  <option key={slot.pickup_time_id} value={slot.pickup_time_id}>
+                                    {slot.time_text ||
+                                      (slot.date ? new Date(slot.date * 1000).toLocaleString('id-ID') : slot.pickup_time_id)}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          )
                         )}
                       </div>
                     )
@@ -2936,7 +2953,7 @@ export default function OrdersPage() {
                 {awbSelected.length > 0 && (
                   <div className="flex items-center gap-1">
                     <button
-                      onClick={handleDownloadAwb}
+                      onClick={() => handleDownloadAwb('SHOPEE')}
                       disabled={bulkBusy || awbTooMany}
                       title={
                         awbTooMany
@@ -2964,13 +2981,35 @@ export default function OrdersPage() {
                     <HelpTip term="btn.printFallback" />
                   </div>
                 )}
-                {tiktokCount > 0 && (
+                {tiktokAwbSelected.length > 0 && (
                   <div className="flex items-center gap-1">
-                    <button onClick={() => handlePrint('TIKTOK')} className="btn bg-tiktok text-white hover:bg-gray-800">
-                      <Printer className="w-4 h-4" />
-                      Cetak Resi TikTok ({tiktokCount})
+                    <button
+                      onClick={() => handleDownloadAwb('TIKTOK')}
+                      disabled={bulkBusy || tiktokAwbTooMany}
+                      title={
+                        tiktokAwbTooMany
+                          ? `Maksimal ${AWB_MAX_PER_DOWNLOAD} paket sekali unduh`
+                          : 'Unduh resi resmi PDF dari TikTok Shop'
+                      }
+                      className="btn bg-tiktok text-white hover:bg-gray-800"
+                    >
+                      {bulkBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Printer className="w-4 h-4" />}
+                      Cetak Resi TikTok ({tiktokAwbSelected.length})
                     </button>
                     <HelpTip term="btn.printTiktok" />
+                  </div>
+                )}
+                {tiktokCount > 0 && (
+                  <div className="flex items-center gap-1">
+                    <button
+                      onClick={() => handlePrint('TIKTOK')}
+                      title="Resi cadangan yang digambar oleh app, pakai hanya kalau resi resmi TikTok gagal diunduh"
+                      className="btn-secondary"
+                    >
+                      <FileDown className="w-4 h-4" />
+                      Resi Cadangan TikTok ({tiktokCount})
+                    </button>
+                    <HelpTip term="btn.printFallback" />
                   </div>
                 )}
                 <button onClick={() => setSelected(new Set())} className="btn-ghost text-gray-500 dark:text-slate-400">

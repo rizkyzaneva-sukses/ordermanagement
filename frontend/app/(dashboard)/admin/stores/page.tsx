@@ -43,6 +43,14 @@ interface AuthorizedShops {
   revoked?: { id: string; name: string; shopId: string }[]
 }
 
+interface PendingTikTokShop {
+  id: string
+  name: string
+  region: string | null
+  sellerType: string | null
+  alreadyConnected: boolean
+}
+
 const statusConfig: Record<string, { label: string; class: string; icon: any }> = {
   ACTIVE: { label: 'Terhubung', class: 'bg-green-100 text-green-700 dark:bg-green-950/60 dark:text-green-300', icon: CheckCircle2 },
   TOKEN_EXPIRED: { label: 'Token Kadaluarsa', class: 'bg-yellow-100 text-yellow-700 dark:bg-yellow-950/60 dark:text-yellow-300', icon: Clock },
@@ -64,6 +72,10 @@ export default function StoresPage() {
   const [reconnecting, setReconnecting] = useState<string | null>(null)
   const [toastMessage, setToastMessage] = useState<string | null>(null)
   const [toastType, setToastType] = useState<'success' | 'error'>('success')
+  const [tiktokSelectToken, setTiktokSelectToken] = useState<string | null>(null)
+  const [tiktokPendingShops, setTiktokPendingShops] = useState<PendingTikTokShop[]>([])
+  const [tiktokSelectedIds, setTiktokSelectedIds] = useState<Set<string>>(new Set())
+  const [tiktokSubmitting, setTiktokSubmitting] = useState(false)
 
   const fetchStores = async () => {
     try {
@@ -107,12 +119,31 @@ export default function StoresPage() {
     const params = new URLSearchParams(window.location.search)
     const connected = params.get('connected')
     const error = params.get('error')
+    const tiktokSelect = params.get('tiktok_select')
     if (connected) {
       const name = connected === 'shopee' ? 'Shopee' : 'TikTok'
       setToastMessage(`Toko ${name} berhasil terhubung!`)
       setToastType('success')
       setTimeout(() => setToastMessage(null), 5000)
       window.history.replaceState(null, '', '/admin/stores')
+    } else if (tiktokSelect) {
+      window.history.replaceState(null, '', '/admin/stores')
+      api.get<any>(`/stores/tiktok/pending/${encodeURIComponent(tiktokSelect)}`)
+        .then((res) => {
+          const shops: PendingTikTokShop[] = res.data?.shops || res.data?.data?.shops || []
+          if (shops.length > 0) {
+            setTiktokSelectToken(tiktokSelect)
+            setTiktokPendingShops(shops)
+            // Pre-select shops not yet linked, or all if all are already linked (re-auth)
+            const unlinked = shops.filter((s) => !s.alreadyConnected)
+            setTiktokSelectedIds(new Set((unlinked.length > 0 ? unlinked : shops).map((s) => s.id)))
+          }
+        })
+        .catch((err) => {
+          setToastMessage(err?.response?.data?.error || 'Sesi pemilihan toko TikTok sudah kedaluwarsa')
+          setToastType('error')
+          setTimeout(() => setToastMessage(null), 8000)
+        })
     } else if (error) {
       setToastMessage(error)
       setToastType('error')
@@ -151,6 +182,39 @@ export default function StoresPage() {
       console.error('Reconnect failed', err)
     } finally {
       setReconnecting(null)
+    }
+  }
+
+  const toggleTikTokShop = (shopId: string) => {
+    setTiktokSelectedIds((prev) => {
+      const next = new Set(prev)
+      if (next.has(shopId)) next.delete(shopId)
+      else next.add(shopId)
+      return next
+    })
+  }
+
+  const handleConfirmTikTokShops = async () => {
+    if (!tiktokSelectToken || tiktokSelectedIds.size === 0) return
+    setTiktokSubmitting(true)
+    try {
+      const res = await api.post<any>(`/stores/tiktok/pending/${encodeURIComponent(tiktokSelectToken)}/connect`, {
+        shopIds: Array.from(tiktokSelectedIds),
+      })
+      const count = res.data?.connected?.length ?? res.data?.data?.connected?.length ?? tiktokSelectedIds.size
+      setTiktokSelectToken(null)
+      setTiktokPendingShops([])
+      setTiktokSelectedIds(new Set())
+      setToastMessage(`${count} toko TikTok Shop berhasil terhubung!`)
+      setToastType('success')
+      setTimeout(() => setToastMessage(null), 5000)
+      await refreshAll()
+    } catch (err: any) {
+      setToastMessage(err?.response?.data?.error || 'Gagal menghubungkan toko TikTok')
+      setToastType('error')
+      setTimeout(() => setToastMessage(null), 8000)
+    } finally {
+      setTiktokSubmitting(false)
     }
   }
 
@@ -364,6 +428,80 @@ export default function StoresPage() {
             </p>
           </div>
         )
+      )}
+
+      {/* Multi-shop TikTok Picker Modal */}
+      {tiktokSelectToken && tiktokPendingShops.length > 0 && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <div className="card w-full max-w-md p-5 space-y-4">
+            <div>
+              <h3 className="text-lg font-bold text-gray-900 dark:text-slate-100">
+                Pilih Toko TikTok Shop
+              </h3>
+              <p className="text-xs text-gray-500 dark:text-slate-400 mt-1">
+                Akun TikTok ini mengotorisasi {tiktokPendingShops.length} toko. Pilih toko mana yang ingin dihubungkan ke OrderPro:
+              </p>
+            </div>
+
+            <div className="space-y-2 max-h-64 overflow-y-auto">
+              {tiktokPendingShops.map((shop) => (
+                <label
+                  key={shop.id}
+                  className="flex items-start gap-3 rounded-lg border border-gray-200 dark:border-slate-700 p-3 cursor-pointer hover:bg-gray-50 dark:hover:bg-slate-800/60"
+                >
+                  <input
+                    type="checkbox"
+                    checked={tiktokSelectedIds.has(shop.id)}
+                    onChange={() => toggleTikTokShop(shop.id)}
+                    className="mt-0.5 rounded border-gray-300 dark:border-slate-600"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="font-medium text-sm text-gray-900 dark:text-slate-100">
+                        {shop.name}
+                      </span>
+                      {shop.alreadyConnected && (
+                        <span className="badge bg-green-100 text-green-700 dark:bg-green-950/60 dark:text-green-300 text-[10px]">
+                          Sudah terhubung
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs text-gray-500 dark:text-slate-400 font-mono">
+                      ID: {shop.id}{shop.region ? ` · ${shop.region}` : ''}
+                    </p>
+                  </div>
+                </label>
+              ))}
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                onClick={() => {
+                  setTiktokSelectToken(null)
+                  setTiktokPendingShops([])
+                }}
+                disabled={tiktokSubmitting}
+                className="btn-ghost"
+              >
+                Batal
+              </button>
+              <button
+                onClick={handleConfirmTikTokShops}
+                disabled={tiktokSubmitting || tiktokSelectedIds.size === 0}
+                className="btn bg-slate-900 hover:bg-slate-800 dark:bg-slate-100 dark:text-slate-900 text-white disabled:opacity-50"
+              >
+                {tiktokSubmitting ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    Menyambungkan...
+                  </>
+                ) : (
+                  `Hubungkan (${tiktokSelectedIds.size})`
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Connected Stores Table */}

@@ -7,6 +7,7 @@ const { authenticate } = require('../middleware/auth');
 const { requireAdmin } = require('../middleware/role');
 const shopeeService = require('../services/shopee');
 const tiktokService = require('../services/tiktok');
+const { getPendingGrant, consumePendingGrant } = require('../services/tiktokOAuthPending');
 
 const router = express.Router();
 
@@ -198,8 +199,11 @@ router.post('/quick-connect', async (req, res) => {
       const redirectUri = `${backendUrl}/api/oauth/shopee/callback`;
       authUrl = shopeeService.getAuthUrl(redirectUri);
     } else {
-      const redirectUri = `${backendUrl}/api/oauth/tiktok/callback`;
-      authUrl = tiktokService.getAuthUrl('', redirectUri);
+      try {
+        authUrl = tiktokService.getAuthUrl();
+      } catch (configErr) {
+        return res.status(400).json({ success: false, error: configErr.message });
+      }
     }
 
     return res.json({
@@ -213,6 +217,132 @@ router.post('/quick-connect', async (req, res) => {
 });
 
 /**
+ * GET /tiktok/pending/:token
+ * List authorized TikTok shops from a multi-shop OAuth grant so the admin can
+ * choose which ones to connect.
+ */
+router.get('/tiktok/pending/:token', async (req, res) => {
+  try {
+    const grant = getPendingGrant(req.params.token);
+    if (!grant) {
+      return res.status(410).json({
+        success: false,
+        error: 'Sesi pemilihan toko TikTok sudah kedaluwarsa. Silakan klik "Login & Hubungkan TikTok Shop" lagi.',
+      });
+    }
+
+    const existing = await prisma.store.findMany({
+      where: { platform: 'TIKTOK', isActive: true },
+      select: { shopId: true },
+    });
+    const linked = new Set(existing.map((s) => String(s.shopId)));
+
+    return res.json({
+      success: true,
+      data: {
+        shops: grant.shops.map((s) => ({
+          id: s.id,
+          name: s.name,
+          region: s.region,
+          sellerType: s.sellerType,
+          alreadyConnected: linked.has(String(s.id)),
+        })),
+      },
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: 'Gagal memuat daftar toko TikTok' });
+  }
+});
+
+/**
+ * POST /tiktok/pending/:token/connect
+ * Connect only the selected TikTok shop(s) from a pending multi-shop grant.
+ * Body: { shopIds: string[] }
+ */
+router.post('/tiktok/pending/:token/connect', async (req, res) => {
+  try {
+    const { shopIds } = req.body || {};
+    if (!Array.isArray(shopIds) || shopIds.length === 0) {
+      return res.status(400).json({ success: false, error: 'Pilih minimal satu toko TikTok untuk dihubungkan' });
+    }
+
+    const grant = getPendingGrant(req.params.token);
+    if (!grant) {
+      return res.status(410).json({
+        success: false,
+        error: 'Sesi pemilihan toko TikTok sudah kedaluwarsa. Silakan login ulang.',
+      });
+    }
+
+    const wanted = new Set(shopIds.map((id) => String(id)));
+    const selectedShops = grant.shops.filter((s) => wanted.has(String(s.id)));
+    if (selectedShops.length === 0) {
+      return res.status(400).json({ success: false, error: 'Toko yang dipilih tidak ditemukan pada sesi otorisasi ini' });
+    }
+
+    const scheduler = getScheduler();
+    const connected = [];
+
+    for (const shop of selectedShops) {
+      if (!shop.cipher) {
+        return res.status(400).json({
+          success: false,
+          error: `TikTok tidak mengembalikan shop_cipher untuk toko ${shop.name} (${shop.id})`,
+        });
+      }
+
+      const existing = await prisma.store.findFirst({
+        where: { platform: 'TIKTOK', shopId: String(shop.id) },
+      });
+
+      let store;
+      if (existing) {
+        store = await prisma.store.update({
+          where: { id: existing.id },
+          data: {
+            name: shop.name || existing.name,
+            shopCipher: shop.cipher,
+            accessToken: encrypt(grant.accessToken),
+            refreshToken: encrypt(grant.refreshToken),
+            tokenExpiry: grant.tokenExpiry,
+            isActive: true,
+            needsReconnect: false,
+          },
+          select: { id: true, name: true, platform: true, shopId: true },
+        });
+      } else {
+        store = await prisma.store.create({
+          data: {
+            name: shop.name || `TikTok Shop ${shop.id}`,
+            platform: 'TIKTOK',
+            shopId: String(shop.id),
+            shopCipher: shop.cipher,
+            accessToken: encrypt(grant.accessToken),
+            refreshToken: encrypt(grant.refreshToken),
+            tokenExpiry: grant.tokenExpiry,
+            isActive: true,
+          },
+          select: { id: true, name: true, platform: true, shopId: true },
+        });
+      }
+
+      connected.push(store);
+      if (scheduler) {
+        scheduler.addStore(store.id).catch((err) =>
+          console.warn(`[stores] Could not register scheduler for TikTok store ${store.id}:`, err.message)
+        );
+      }
+    }
+
+    consumePendingGrant(req.params.token);
+    return res.json({ success: true, data: { connected } });
+  } catch (err) {
+    console.error('[stores] TikTok multi-shop connect error:', err);
+    return res.status(500).json({ success: false, error: err.message || 'Gagal menghubungkan toko TikTok' });
+  }
+});
+
+/**
  * POST /
  * Add a new store
  * Body: { name, platform, shopId, accessToken, refreshToken }
@@ -220,7 +350,7 @@ router.post('/quick-connect', async (req, res) => {
  */
 router.post('/', async (req, res) => {
   try {
-    const { name, platform, shopId, accessToken, refreshToken } = req.body;
+    const { name, platform, shopId, shopCipher, accessToken, refreshToken } = req.body;
 
     if (!name || !platform || !shopId) {
       return res.status(400).json({ success: false, error: 'name, platform, and shopId are required' });
@@ -238,6 +368,7 @@ router.post('/', async (req, res) => {
         name,
         platform,
         shopId,
+        ...(shopCipher ? { shopCipher: String(shopCipher) } : {}),
         accessToken: encrypt(accessToken),
         refreshToken: encrypt(refreshToken),
         tokenExpiry: new Date(Date.now() + expiryHours * 60 * 60 * 1000),
@@ -277,7 +408,7 @@ router.post('/', async (req, res) => {
 router.patch('/:id', async (req, res) => {
   try {
     const { id } = req.params;
-    const { name, platform, shopId, accessToken, refreshToken } = req.body;
+    const { name, platform, shopId, shopCipher, accessToken, refreshToken } = req.body;
 
     const existing = await prisma.store.findUnique({ where: { id } });
     if (!existing) {
@@ -288,6 +419,7 @@ router.patch('/:id', async (req, res) => {
     if (name !== undefined) data.name = name;
     if (platform !== undefined) data.platform = platform;
     if (shopId !== undefined) data.shopId = shopId;
+    if (shopCipher !== undefined) data.shopCipher = shopCipher;
     if (accessToken !== undefined) data.accessToken = encrypt(accessToken);
     if (refreshToken !== undefined) data.refreshToken = encrypt(refreshToken);
 
@@ -367,34 +499,46 @@ router.post('/:id/reconnect', async (req, res) => {
     // Platform-specific token refresh — delegate to service methods (correct signing)
     let newAccessToken;
     let newRefreshToken;
+    let tokenExpiry;
+    let resolvedShopCipher = store.shopCipher || null;
 
     switch (store.platform) {
       case 'SHOPEE': {
         const result = await shopeeService.refreshToken(refreshToken, store.shopId);
         newAccessToken = result.access_token;
         newRefreshToken = result.refresh_token;
+        tokenExpiry = new Date(Date.now() + 4 * 60 * 60 * 1000);
         break;
       }
       case 'TIKTOK': {
         const result = await tiktokService.refreshToken(refreshToken);
         newAccessToken = result.access_token;
         newRefreshToken = result.refresh_token;
+        tokenExpiry = tiktokService.computeTokenExpiry(result, 24);
+        if (!resolvedShopCipher && newAccessToken) {
+          try {
+            const shops = await tiktokService.getAuthorizedShops(newAccessToken);
+            const match = shops.find((s) => String(s.id) === String(store.shopId))
+              || (shops.length === 1 ? shops[0] : null);
+            if (match?.cipher) resolvedShopCipher = match.cipher;
+          } catch (cipherErr) {
+            console.warn(`[stores] Could not backfill TikTok shopCipher for ${store.id}:`, cipherErr.message);
+          }
+        }
         break;
       }
       default:
         return res.status(400).json({ success: false, error: `Unsupported platform: ${store.platform}` });
     }
 
-    // Update stored tokens + expiry
-    // Shopee access token: ~4 hours; TikTok access token: ~24 hours
-    const expiryHours = store.platform === 'TIKTOK' ? 24 : 4;
     const updateData = {
-      tokenExpiry: new Date(Date.now() + expiryHours * 60 * 60 * 1000),
+      tokenExpiry,
       // The refresh just succeeded, so the store is healthy again. Without this
       // refreshExpiringTokens() would keep skipping it (it only considers stores
       // with needsReconnect = false) and automatic upkeep would never resume.
       needsReconnect: false,
     };
+    if (resolvedShopCipher && !store.shopCipher) updateData.shopCipher = resolvedShopCipher;
     if (newAccessToken) updateData.accessToken = encrypt(newAccessToken);
     if (newRefreshToken) updateData.refreshToken = encrypt(newRefreshToken);
 

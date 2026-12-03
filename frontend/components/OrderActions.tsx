@@ -102,6 +102,8 @@ interface SplitOptions {
 }
 
 interface ShippingOptions {
+  platform?: 'SHOPEE' | 'TIKTOK'
+  pickupSlotOptional?: boolean
   availableModes: string[]
   suggestedMode: string | null
   logisticsStatus: string | null
@@ -245,17 +247,20 @@ export default function OrderActions({
   }, [menuOpen])
 
   const isShopee = order.platform === 'SHOPEE'
+  const isTikTok = order.platform === 'TIKTOK'
+  const isFulfillmentSupported = isShopee || isTikTok
+  const platformLabel = isTikTok ? 'TikTok Shop' : 'Shopee'
   // Printable means the waybill exists and has not been printed from here yet.
   const canPrint = Boolean(order.trackingNumber) && !order.printed
-  const canShip = isShopee && ['READY_TO_SHIP', 'RETRY_SHIP'].includes(order.status)
+  const canShip = isFulfillmentSupported && ['READY_TO_SHIP', 'RETRY_SHIP'].includes(order.status)
   const canRetry = isShopee && (order.status === 'RETRY_SHIP' || order.logisticsStatus === 'LOGISTICS_PICKUP_RETRY')
   const canCancel = isShopee && ['UNPAID', 'READY_TO_SHIP', 'PROCESSED'].includes(order.status)
   const canAnswerCancellation = isShopee && order.status === 'IN_CANCEL'
-  const canTrack = isShopee && Boolean(order.trackingNumber)
+  const canTrack = isFulfillmentSupported && Boolean(order.trackingNumber)
   // Splitting and merging are only legal while READY_TO_SHIP (KB §6)
   const canSplit = isShopee && order.status === 'READY_TO_SHIP'
   const canUnsplit = canSplit && Boolean(order.packageNumber)
-  const hasStoredAwb = isShopee && Boolean(order.awbFetchedAt)
+  const hasStoredAwb = isFulfillmentSupported && Boolean(order.awbFetchedAt)
 
   const itemKey = (i: SplitItem) => `${i.itemId}::${i.modelId}::${i.orderItemId}`
 
@@ -437,13 +442,16 @@ export default function OrderActions({
     try {
       const modeData: Record<string, any> = {}
       if (mode === 'pickup') {
-        if (!addressId || !pickupTimeId) {
-          setError('Pilih alamat dan slot waktu penjemputan terlebih dahulu')
-          setBusy(false)
-          return
+        const hasAddresses = Boolean(options?.pickup?.address_list?.length)
+        if (!options?.pickupSlotOptional || hasAddresses) {
+          if (!addressId || !pickupTimeId) {
+            setError('Pilih alamat dan slot waktu penjemputan terlebih dahulu')
+            setBusy(false)
+            return
+          }
+          modeData.address_id = addressId
+          modeData.pickup_time_id = pickupTimeId
         }
-        modeData.address_id = addressId
-        modeData.pickup_time_id = pickupTimeId
       } else if (mode === 'non_integrated') {
         if (!trackingNumberInput.trim()) {
           setError('Nomor resi wajib diisi untuk mode non-integrated')
@@ -541,7 +549,7 @@ export default function OrderActions({
 
       setNotice(
         changes.length === 0
-          ? 'Sudah sesuai dengan Shopee — tidak ada yang berubah.'
+          ? `Sudah sesuai dengan ${platformLabel} — tidak ada yang berubah.`
           : [
             statusChange
               ? `Status: ${STATUS_NAMES[statusChange.from] || statusChange.from} → ${STATUS_NAMES[statusChange.to] || statusChange.to}`
@@ -599,7 +607,7 @@ export default function OrderActions({
   }
 
   const hasAnyAction =
-    isShopee || canShip || canRetry || canCancel || canAnswerCancellation || canTrack || canSplit || hasStoredAwb
+    isFulfillmentSupported || canShip || canRetry || canCancel || canAnswerCancellation || canTrack || canSplit || hasStoredAwb
 
   if (!hasAnyAction) {
     return <span className="text-xs text-gray-400 dark:text-slate-500">—</span>
@@ -633,12 +641,12 @@ export default function OrderActions({
             {/* First, and available whatever the status: this is the action
                 for "the row looks wrong", so it has to be reachable exactly
                 when nothing else in this menu applies. */}
-            {isShopee && (
+            {isFulfillmentSupported && (
               <>
                 <MenuItem
                   icon={RefreshCcw}
                   label="Sinkron pesanan"
-                  hint="Baca ulang pesanan ini dari Shopee, kalau barisnya terlihat tidak sesuai."
+                  hint={`Baca ulang pesanan ini dari ${platformLabel}, kalau barisnya terlihat tidak sesuai.`}
                   onClick={syncOrder}
                 />
                 <div className="border-t border-gray-100 dark:border-slate-700 my-1" />
@@ -668,7 +676,7 @@ export default function OrderActions({
                 onClick={() => openShippingModal('retry')}
               />
             )}
-            {isShopee && (
+            {isFulfillmentSupported && (
               <MenuItem
                 icon={RefreshCw}
                 label="Ambil nomor resi"
@@ -688,7 +696,7 @@ export default function OrderActions({
               <MenuItem
                 icon={FileDown}
                 label="Unduh AWB tersimpan"
-                hint="Unduh lagi label resi resmi Shopee yang sudah pernah diambil."
+                hint={`Unduh lagi label resi resmi ${platformLabel} yang sudah pernah diambil.`}
                 onClick={downloadStoredAwb}
               />
             )}
@@ -784,7 +792,7 @@ export default function OrderActions({
 
             {busy && (
               <div className="flex items-center gap-2 text-sm text-gray-500 dark:text-slate-400">
-                <Loader2 className="w-4 h-4 animate-spin" /> Menghubungi Shopee…
+                <Loader2 className="w-4 h-4 animate-spin" /> Menghubungi {platformLabel}…
               </div>
             )}
 
@@ -831,44 +839,50 @@ export default function OrderActions({
                 )}
 
                 {mode === 'pickup' && (
-                  <>
-                    <div>
-                      <FieldLabel term="ship.address">Alamat penjemputan</FieldLabel>
-                      <select
-                        className="input"
-                        value={addressId ?? ''}
-                        onChange={(e) => {
-                          const id = Number(e.target.value)
-                          setAddressId(id)
-                          const addr = options.pickup?.address_list?.find((a) => a.address_id === id)
-                          setPickupTimeId(addr?.time_slot_list?.[0]?.pickup_time_id || '')
-                        }}
-                      >
-                        {(options.pickup?.address_list || []).map((a) => (
-                          <option key={a.address_id} value={a.address_id}>
-                            {[a.address, a.city, a.state].filter(Boolean).join(', ') || `Alamat #${a.address_id}`}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
+                  options.pickupSlotOptional && !(options.pickup?.address_list?.length) ? (
+                    <p className="rounded-md bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 px-3 py-2 text-xs text-slate-600 dark:text-slate-300">
+                      TikTok Shop akan menggunakan alamat & jadwal penjemputan default yang sudah diatur di Seller Center.
+                    </p>
+                  ) : (
+                    <>
+                      <div>
+                        <FieldLabel term="ship.address">Alamat penjemputan</FieldLabel>
+                        <select
+                          className="input"
+                          value={addressId ?? ''}
+                          onChange={(e) => {
+                            const id = Number(e.target.value)
+                            setAddressId(id)
+                            const addr = options.pickup?.address_list?.find((a) => a.address_id === id)
+                            setPickupTimeId(addr?.time_slot_list?.[0]?.pickup_time_id || '')
+                          }}
+                        >
+                          {(options.pickup?.address_list || []).map((a) => (
+                            <option key={a.address_id} value={a.address_id}>
+                              {[a.address, a.city, a.state].filter(Boolean).join(', ') || `Alamat #${a.address_id}`}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
 
-                    <div>
-                      <FieldLabel term="ship.slot">Slot waktu</FieldLabel>
-                      <select className="input" value={pickupTimeId} onChange={(e) => setPickupTimeId(e.target.value)}>
-                        {(selectedAddress?.time_slot_list || []).map((slot) => (
-                          <option key={slot.pickup_time_id} value={slot.pickup_time_id}>
-                            {slot.time_text ||
-                              (slot.date ? new Date(slot.date * 1000).toLocaleString('id-ID') : slot.pickup_time_id)}
-                          </option>
-                        ))}
-                      </select>
-                      {(selectedAddress?.time_slot_list || []).length === 0 && (
-                        <p className="text-xs text-amber-600 dark:text-amber-400 mt-1">
-                          Tidak ada slot tersedia. Biasanya berarti pesanan sudah dikirim atau batas waktu kirim terlewat.
-                        </p>
-                      )}
-                    </div>
-                  </>
+                      <div>
+                        <FieldLabel term="ship.slot">Slot waktu</FieldLabel>
+                        <select className="input" value={pickupTimeId} onChange={(e) => setPickupTimeId(e.target.value)}>
+                          {(selectedAddress?.time_slot_list || []).map((slot) => (
+                            <option key={slot.pickup_time_id} value={slot.pickup_time_id}>
+                              {slot.time_text ||
+                                (slot.date ? new Date(slot.date * 1000).toLocaleString('id-ID') : slot.pickup_time_id)}
+                            </option>
+                          ))}
+                        </select>
+                        {(selectedAddress?.time_slot_list || []).length === 0 && (
+                          <p className="text-xs text-amber-600 dark:text-amber-400 mt-1">
+                            Tidak ada slot tersedia. Biasanya berarti pesanan sudah dikirim atau batas waktu kirim terlewat.
+                          </p>
+                        )}
+                      </div>
+                    </>
+                  )
                 )}
 
                 {mode === 'non_integrated' && (
