@@ -53,6 +53,8 @@ app.use('/api/chat', require('./routes/chat'));
 app.use('/api/sync', require('./routes/sync'));
 app.use('/api/dashboard', require('./routes/dashboard'));
 app.use('/api/system', require('./routes/system'));
+app.use('/api/integrations', require('./routes/integrations'));
+app.use('/api/v1', require('./routes/publicV1'));
 
 // ── Frontend (Next.js static export) ──────────────────
 const frontendPath = path.join(__dirname, '../frontend/out');

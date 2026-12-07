@@ -17,6 +17,7 @@ const tiktokService  = require('./tiktok.js');
 const { ensureFreshToken, ensureTikTokShopCipher, isReconnectError } = require('./tokens.js');
 const { orderNeedsDetail } = require('./orderRefresh.js');
 const { buildSyncCheck } = require('../utils/syncCheck.js');
+const { classifyOrderChange, emitOrderEvents } = require('./outboundWebhooks.js');
 
 // ── Concurrency ───────────────────────────────────────────────────────────────
 
@@ -119,22 +120,29 @@ async function fetchShopeePackageIndex(accessToken, shopId, warnings) {
  * @returns {Object[]}
  */
 function expandShopeeOrderToPackages(order, knownPackages) {
-  const baseItems = (order.item_list || []).map(item => ({
-    name:     item.item_name,
-    quantity: item.model_quantity_purchased || 1,
-    price:    item.model_discounted_price || item.item_price || 0,
-    itemId:   item.item_id,
-    modelId:  item.model_id,
-    // Needed to build a split_order payload and to detect items that may not be
-    // separated: same orderItemId = bundle deal, same addOnDealId = add-on (KB §6.3)
-    orderItemId:      item.order_item_id,
-    promotionGroupId: item.promotion_group_id,
-    addOnDealId:      item.add_on_deal_id,
-  }));
+  const baseItems = (order.item_list || []).map(item => {
+    const sku = String(item.model_sku || item.item_sku || '').trim();
+    const variant = String(item.model_name || '').trim();
+    return {
+      name:     item.item_name,
+      ...(variant ? { variant } : {}),
+      ...(sku ? { sku } : {}),
+      quantity: item.model_quantity_purchased || 1,
+      price:    item.model_discounted_price || item.item_price || 0,
+      itemId:   item.item_id,
+      modelId:  item.model_id,
+      // Needed to build a split_order payload and to detect items that may not be
+      // separated: same orderItemId = bundle deal, same addOnDealId = add-on (KB §6.3)
+      orderItemId:      item.order_item_id,
+      promotionGroupId: item.promotion_group_id,
+      addOnDealId:      item.add_on_deal_id,
+    };
+  });
 
   const common = {
     orderId:         order.order_sn,
     buyerName:       order.recipient_address?.name || order.buyer_username || 'Unknown',
+    buyerUsername:   order.buyer_username ? String(order.buyer_username) : null,
     // Kept as a string: it is what chat conversations are matched on, and
     // an id is an identifier, not a number to do arithmetic with.
     buyerUserId:     order.buyer_user_id ? String(order.buyer_user_id) : null,
@@ -183,6 +191,8 @@ function expandShopeeOrderToPackages(order, knownPackages) {
           bi.itemId === pi.item_id && (bi.modelId === pi.model_id || !pi.model_id));
         return match || {
           name:     pi.item_name || 'Product',
+          ...(pi.model_name ? { variant: String(pi.model_name).trim() } : {}),
+          ...(pi.model_sku || pi.item_sku ? { sku: String(pi.model_sku || pi.item_sku).trim() } : {}),
           quantity: pi.model_quantity_purchased || pi.quantity || 1,
           price:    0,
           itemId:   pi.item_id,
@@ -891,7 +901,10 @@ async function runStoreSync(storeId) {
 
   console.log(`[sync] Fetched ${orders.length} orders from ${store.platform} for store ${storeId}`);
 
-  const { created, updated } = await upsertOrderRows(storeId, orders);
+  const { created, updated, changes } = await upsertOrderRows(storeId, orders);
+  if (changes.length > 0) {
+    await emitOrderEvents(store, changes);
+  }
 
   // Anything the platform did not hand back this run is still sitting in the
   // database with whatever status it had last time — reconcile stale rows.
@@ -950,6 +963,7 @@ async function upsertOrderRows(storeId, orders) {
   let created = 0;
   let updated = 0;
   let adopted = 0;
+  const changes = [];
 
   // How many package rows this batch carries per order. A single-package order
   // is the only case where a placeholder row can be matched to a package
@@ -1006,12 +1020,13 @@ async function upsertOrderRows(storeId, orders) {
       // scheduled run is in flight). Let the unique constraint arbitrate and
       // fall through to an update rather than failing the whole sync.
       try {
-        await prisma.order.create({
+        const createdRow = await prisma.order.create({
           data: {
             orderId:         orderData.orderId,
             storeId,
             packageNumber,
             buyerName:       orderData.buyerName,
+            buyerUsername:   orderData.buyerUsername || null,
             buyerUserId:     orderData.buyerUserId || null,
             buyerAddress:    orderData.buyerAddress,
             buyerPhone:      orderData.buyerPhone,
@@ -1031,6 +1046,7 @@ async function upsertOrderRows(storeId, orders) {
             orderDate:       orderData.orderDate,
           },
         });
+        changes.push({ event: 'order.created', order: createdRow });
         created++;
         continue;
       } catch (err) {
@@ -1047,7 +1063,7 @@ async function upsertOrderRows(storeId, orders) {
       });
       if (!row) continue;
 
-      await prisma.order.update({
+      const updatedRow = await prisma.order.update({
         where: { id: row.id },
         data: {
           status:          orderData.status,
@@ -1058,6 +1074,7 @@ async function upsertOrderRows(storeId, orders) {
           trackingNumber:  orderData.trackingNumber || row.trackingNumber,
           shippingCourier: orderData.shippingCourier || row.shippingCourier,
           items:           JSON.stringify(Array.isArray(orderData.items) ? orderData.items : []),
+          buyerUsername:   orderData.buyerUsername ?? row.buyerUsername,
           buyerNote:       orderData.buyerNote    ?? row.buyerNote,
           buyerUserId:     orderData.buyerUserId  ?? row.buyerUserId,
           paymentMethod:   orderData.paymentMethod ?? row.paymentMethod,
@@ -1067,6 +1084,10 @@ async function upsertOrderRows(storeId, orders) {
           shipByDate:      orderData.shipByDate ?? row.shipByDate,
         },
       });
+      const event = classifyOrderChange(row, updatedRow);
+      if (event) {
+        changes.push({ event, order: updatedRow, previousStatus: row.status });
+      }
       updated++;
     }
   }
@@ -1075,7 +1096,7 @@ async function upsertOrderRows(storeId, orders) {
     console.log(`[sync] Re-keyed ${adopted} row(s) rather than duplicating them`);
   }
 
-  return { created, updated, adopted };
+  return { created, updated, adopted, changes };
 }
 
 /** Local statuses that still expect an operator to act, so drift is expensive. */
@@ -1211,7 +1232,10 @@ async function reconcileUnseenShopeeOrders(store, accessToken, seenOrderSns) {
       });
 
       await backfillShopeeTracking(accessToken, store.shopId, refreshed);
-      await upsertOrderRows(store.id, refreshed);
+      const { changes } = await upsertOrderRows(store.id, refreshed);
+      if (changes.length > 0) {
+        await emitOrderEvents(store, changes);
+      }
 
       reconciled += details.length;
     } catch (err) {
@@ -1263,7 +1287,10 @@ async function reconcileUnseenTikTokOrders(store, accessToken, shopCipher, seenO
         .flatMap((o) => expandTikTokOrderToPackages(o))
         .filter((row) => Boolean(row.status));
 
-      await upsertOrderRows(store.id, refreshed);
+      const { changes } = await upsertOrderRows(store.id, refreshed);
+      if (changes.length > 0) {
+        await emitOrderEvents(store, changes);
+      }
       reconciled += details.length;
     } catch (err) {
       console.warn(`[sync] TikTok reconciliation chunk of ${chunk.length} failed: ${err.message}`);

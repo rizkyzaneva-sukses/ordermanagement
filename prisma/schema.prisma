@@ -27,6 +27,8 @@ model User {
   chatReplies     ChatReply[]
   activityLogs    ActivityLog[]
   stockMovements  StockMovement[]
+  apiKeys         ApiKey[]
+  webhookEndpoints WebhookEndpoint[]
 
   @@map("users")
 }
@@ -253,6 +255,9 @@ model Order {
   // let duplicates through the unique constraint below.
   packageNumber      String    @default("")
   buyerName          String
+  // Marketplace buyer username (e.g., Shopee buyer_username). Distinct from
+  // buyerName, which holds the shipping label recipient name.
+  buyerUsername      String?
   // Shopee's user id for the buyer. `buyerName` is the recipient on the
   // address label — masked, and not who is typing in chat — so this is the
   // only field that ties a chat conversation (its `to_id`) to the buyer's
@@ -462,4 +467,86 @@ model AppSetting {
   updatedAt DateTime @updatedAt
 
   @@map("app_settings")
+}
+
+// External integration API key for `/api/v1/*` consumers (e.g. JYF Operational App).
+// The raw key (`op_live_...`) is never stored — only its SHA-256 hash and a
+// short visible prefix for identification in the Admin UI.
+model ApiKey {
+  id           String    @id @default(cuid())
+  name         String
+  keyPrefix    String
+  keyHash      String    @unique
+  scopes       String[]  @default([])
+  // Empty array = all stores; non-empty = restricted strictly to those store IDs.
+  storeIds     String[]  @default([])
+  isActive     Boolean   @default(true)
+  expiresAt    DateTime?
+  lastUsedAt   DateTime?
+  lastUsedIp   String?
+  requestCount Int       @default(0)
+  createdById  String?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  createdBy User? @relation(fields: [createdById], references: [id], onDelete: SetNull)
+
+  @@index([isActive])
+  @@index([createdById])
+  @@map("api_keys")
+}
+
+// Registered outbound webhook target receiving signed HMAC-SHA256 JSON events
+// whenever OrderPro syncs new/updated orders or master stock changes.
+model WebhookEndpoint {
+  id                  String    @id @default(cuid())
+  name                String
+  url                 String
+  // Encrypted with AES-256-GCM via src/utils/crypto.js (same as Store tokens).
+  secret              String
+  secretHint          String    @default("")
+  events              String[]  @default([])
+  // Empty array = all stores; non-empty = only events belonging to those stores.
+  storeIds            String[]  @default([])
+  isActive            Boolean   @default(true)
+  lastDeliveryAt      DateTime?
+  lastStatus          Int?
+  lastError           String?
+  consecutiveFailures Int       @default(0)
+  createdById         String?
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+
+  createdBy  User?             @relation(fields: [createdById], references: [id], onDelete: SetNull)
+  deliveries WebhookDelivery[]
+
+  @@index([isActive])
+  @@map("webhook_endpoints")
+}
+
+// Delivery audit log and retry state for each outbound webhook dispatch.
+model WebhookDelivery {
+  id           String    @id @default(cuid())
+  endpointId   String
+  event        String
+  eventId      String
+  storeId      String?
+  orderId      String?
+  payload      Json
+  // PENDING | SUCCESS | FAILED
+  status       String    @default("PENDING")
+  httpStatus   Int?
+  responseBody String?
+  error        String?
+  attempts     Int       @default(0)
+  nextRetryAt  DateTime?
+  deliveredAt  DateTime?
+  createdAt    DateTime  @default(now())
+
+  endpoint WebhookEndpoint @relation(fields: [endpointId], references: [id], onDelete: Cascade)
+
+  @@index([endpointId, createdAt])
+  @@index([status, createdAt])
+  @@index([eventId])
+  @@map("webhook_deliveries")
 }

@@ -31,6 +31,34 @@ const {
 const { buildWorkbook, readSheet } = require('../services/importWorkbook');
 const { stockPushQueue, hasQueueWorkers } = require('../services/queue');
 const { getAutoDeductSince, setAutoDeduct } = require('../services/orderStock');
+const { emitStockUpdated } = require('../services/outboundWebhooks');
+
+async function emitStockWebhooksForBatch(changes, source) {
+  if (!Array.isArray(changes) || changes.length === 0) return;
+  try {
+    const ids = changes.map((c) => c.id);
+    const rows = await prisma.product.findMany({
+      where: { id: { in: ids } },
+      include: { listings: { select: { storeId: true } } },
+    });
+    const byId = new Map(rows.map((r) => [r.id, r]));
+    for (const ch of changes) {
+      const product = byId.get(ch.id);
+      if (!product || ch.from === ch.to) continue;
+      const linkedStoreIds = [...new Set(product.listings.map((l) => l.storeId))];
+      await emitStockUpdated({
+        product,
+        previousStock: ch.from,
+        newStock: ch.to,
+        delta: ch.to - ch.from,
+        source,
+        linkedStoreIds,
+      });
+    }
+  } catch (err) {
+    console.warn('[masters] emitStockWebhooksForBatch failed:', err.message);
+  }
+}
 
 router.use(authenticate);
 
@@ -1086,6 +1114,7 @@ router.post('/masters/stock', async (req, res) => {
 
       console.log(`[masters] Stock set per master on ${valid.length} master(s)`);
       const push = await pushAfterSave(valid.map(w => w.id));
+      await emitStockWebhooksForBatch(valid.map(w => ({ id: w.id, from: current.get(w.id), to: w.stock })), 'ui:manual');
 
       return res.json({
         success: true,
@@ -1134,6 +1163,7 @@ router.post('/masters/stock', async (req, res) => {
 
     console.log(`[masters] Stock ${mode} ${amount} on ${masters.length} master(s), ${clamped} floored at 0`);
     const push = await pushAfterSave(masters.map(m => m.id));
+    await emitStockWebhooksForBatch(writes.map(w => ({ id: w.id, from: was.get(w.id), to: w.stock })), 'ui:batch');
 
     return res.json({
       success: true,

@@ -153,5 +153,9 @@ const productPublishQueue = new Queue('product-publish', { connection });
 // Stock pushed after an import. An import can touch hundreds of masters across
 // fourteen shops, far longer than one request should be held open for.
 const stockPushQueue = new Queue('stock-push', { connection });
+// Outbound integration webhooks (OrderPro → external apps such as JYF).
+// Dedicated queue so a slow or offline downstream receiver retries cleanly
+// with exponential backoff without ever slowing order syncs.
+const webhookQueue = new Queue('outbound-webhooks', { connection });
 
-module.exports = { syncQueue, printQueue, productPublishQueue, stockPushQueue, connection, isRedisReady, hasQueueWorkers, connect };
+module.exports = { syncQueue, printQueue, productPublishQueue, stockPushQueue, webhookQueue, connection, isRedisReady, hasQueueWorkers, connect };

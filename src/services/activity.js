@@ -81,6 +81,22 @@ const ACTIONS = {
   'PATCH /api/users/:id': 'Ubah user',
   'DELETE /api/users/:id': 'Nonaktifkan user',
   'PATCH /api/users/:id/stores': 'Ubah akses toko user',
+  'POST /api/integrations/api-keys': 'Buat API Key',
+  'PATCH /api/integrations/api-keys/:id': 'Ubah API Key',
+  'DELETE /api/integrations/api-keys/:id': 'Hapus API Key',
+  'POST /api/integrations/webhooks': 'Tambah Webhook',
+  'PATCH /api/integrations/webhooks/:id': 'Ubah Webhook',
+  'POST /api/integrations/webhooks/:id/rotate-secret': 'Putar Secret Webhook',
+  'DELETE /api/integrations/webhooks/:id': 'Hapus Webhook',
+  'POST /api/integrations/webhooks/:id/test': 'Tes Webhook',
+  'POST /api/integrations/webhooks/deliveries/:deliveryId/retry': 'Kirim Ulang Webhook',
+
+  // Public API v1 (eksternal)
+  'POST /api/v1/sync': 'API: Picu sinkron pesanan',
+  'POST /api/v1/orders/:id/sync': 'API: Sinkron satu pesanan',
+  'POST /api/v1/orders/:id/ship': 'API: Atur pengiriman',
+  'POST /api/v1/orders/:id/refresh-tracking': 'API: Perbarui nomor resi',
+  'PATCH /api/v1/products/:sku/stock': 'API: Ubah stok master',
 };
 
 const SECRET_KEY = /pass|token|secret|signature|authorization/i;

@@ -4,6 +4,7 @@ const pdfService          = require('./services/pdf.js');
 const fulfillmentService  = require('./services/fulfillment.js');
 const { runPublish }      = require('./services/productPublish.js');
 const { pushMasterStock } = require('./services/stockPush.js');
+const { handleWebhookDelivery } = require('./services/outboundWebhooks.js');
 const prisma              = require('./prisma/client.js');
 const { connection, syncQueue, isRedisReady, hasQueueWorkers } = require('./services/queue.js');
 const config              = require('./config/index.js');
@@ -144,6 +145,16 @@ stockPushWorker.on('failed', (job, err) => {
   console.error(`[stock-push] Job ${job?.id} failed:`, err.message);
 });
 
+// Outbound integration webhooks (OrderPro → external apps such as JYF).
+const webhookWorker = new Worker('outbound-webhooks', handleWebhookDelivery, {
+  connection,
+  concurrency: 5,
+});
+
+webhookWorker.on('failed', (job, err) => {
+  console.error(`[webhooks] Job ${job?.id} failed (attempt ${job?.attemptsMade}):`, err.message);
+});
+
 syncWorker.on('completed', (job) => {
   console.log(`[sync] Job ${job.id} completed`);
 });
@@ -247,4 +258,4 @@ setTimeout(() => {
 
 console.log('[worker] OrderPro workers started');
 
-module.exports = { syncWorker, printWorker, productPublishWorker, stockPushWorker, handleSync, handlePrintBatch };
+module.exports = { syncWorker, printWorker, productPublishWorker, stockPushWorker, webhookWorker, handleSync, handlePrintBatch, handleWebhookDelivery };

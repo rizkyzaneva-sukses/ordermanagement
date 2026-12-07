@@ -20,6 +20,7 @@ import {
   MessageCircle,
   History,
   Rocket,
+  Webhook,
 } from 'lucide-react'
 import api from '@/lib/api'
 import { User, logout } from '@/lib/auth'
@@ -42,6 +43,7 @@ const navItems = [
 const adminItems = [
   { href: '/admin/users', label: 'Kelola User', icon: Users },
   { href: '/admin/stores', label: 'Kelola Toko', icon: Store },
+  { href: '/admin/integrations', label: 'API & Webhook', icon: Webhook },
   { href: '/admin/activity', label: 'Log Aktivitas', icon: History },
   { href: '/admin/settings', label: 'Pengaturan', icon: Settings },
 ]

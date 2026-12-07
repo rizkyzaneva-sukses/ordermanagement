@@ -29,6 +29,15 @@ const {
 } = require('./syncDirect.js');
 const { ensureTikTokShopCipher } = require('./tokens.js');
 const { isDropoffOnlyCourier, modePreferenceFor } = require('../utils/couriers.js');
+const { classifyOrderChange, emitOrderEvents } = require('./outboundWebhooks.js');
+
+/** Emit one outbound webhook event if an order row meaningfully changed. */
+async function emitSingleOrderChange(store, before, after) {
+  const event = classifyOrderChange(before, after);
+  if (event) {
+    await emitOrderEvents(store, [{ event, order: after, previousStatus: before?.status || null }]);
+  }
+}
 
 const config = require('../config/index.js');
 
@@ -619,6 +628,7 @@ async function arrangeShipment(orderRowId, options = {}) {
     });
 
     console.log(`[fulfillment] Shipped TikTok ${ctx.order.orderId} pkg=${packageId} mode=${mode} tracking=${trackingNumber || '(pending)'}`);
+    await emitSingleOrderChange(ctx.store, ctx.order, updated);
     return { alreadyArranged: false, mode, trackingNumber, order: updated };
   }
 
@@ -701,6 +711,7 @@ async function arrangeShipment(orderRowId, options = {}) {
   });
 
   console.log(`[fulfillment] Shipped ${ctx.order.orderId} pkg=${ctx.order.packageNumber || '(default)'} mode=${mode} tracking=${trackingNumber || '(pending)'}`);
+  await emitSingleOrderChange(ctx.store, ctx.order, updated);
 
   return { alreadyArranged: false, mode, trackingNumber, order: updated };
 }
@@ -1163,6 +1174,7 @@ async function applyOrderDetail(store, detail) {
 
   let created = 0;
   let updated = 0;
+  const changes = [];
 
   for (const row of rows) {
     const packageNumber = row.packageNumber || '';
@@ -1182,15 +1194,18 @@ async function applyOrderDetail(store, detail) {
       // Was missing entirely, so re-syncing an order used to wipe out the
       // shipping deadline the list sorts by.
       shipByDate:         row.shipByDate ?? match?.shipByDate ?? null,
+      buyerUsername:      row.buyerUsername ?? match?.buyerUsername ?? null,
       buyerUserId:        row.buyerUserId ?? match?.buyerUserId ?? null,
       items:              JSON.stringify(row.items || []),
     };
 
     if (match) {
-      await prisma.order.update({ where: { id: match.id }, data });
+      const saved = await prisma.order.update({ where: { id: match.id }, data });
+      const event = classifyOrderChange(match, saved);
+      if (event) changes.push({ event, order: saved, previousStatus: match.status });
       updated++;
     } else {
-      await prisma.order.create({
+      const saved = await prisma.order.create({
         data: {
           ...data,
           orderId:         orderSn,
@@ -1207,8 +1222,13 @@ async function applyOrderDetail(store, detail) {
           orderDate:       row.orderDate,
         },
       });
+      changes.push({ event: 'order.created', order: saved });
       created++;
     }
+  }
+
+  if (changes.length > 0) {
+    await emitOrderEvents(store, changes);
   }
 
   const livePackages = new Set(rows.map(r => r.packageNumber || ''));
@@ -1628,10 +1648,21 @@ async function cancelOrder(orderRowId, { reason, itemList } = {}) {
   await shopeeService.cancelOrder(ctx.accessToken, ctx.store.shopId, ctx.order.orderId, reason, items);
 
   // Every package of the order dies with it, not just this row
+  const beforeRows = await prisma.order.findMany({
+    where: { storeId: ctx.store.id, orderId: ctx.order.orderId },
+  });
   await prisma.order.updateMany({
     where: { storeId: ctx.store.id, orderId: ctx.order.orderId },
     data: { status: 'CANCELLED', cancelReason: reason, isBatchSelected: false },
   });
+  const afterRows = await prisma.order.findMany({
+    where: { storeId: ctx.store.id, orderId: ctx.order.orderId },
+  });
+  const beforeById = new Map(beforeRows.map(r => [r.id, r]));
+  const cancelChanges = afterRows
+    .map(r => ({ event: classifyOrderChange(beforeById.get(r.id), r), order: r, previousStatus: beforeById.get(r.id)?.status }))
+    .filter(c => Boolean(c.event));
+  if (cancelChanges.length > 0) await emitOrderEvents(ctx.store, cancelChanges);
 
   console.log(`[fulfillment] Cancelled ${ctx.order.orderId} reason=${reason}`);
   return { orderId: ctx.order.orderId, reason };
@@ -1662,6 +1693,9 @@ async function respondToCancellation(orderRowId, operation) {
   // A rejection returns the order to its previous status, which only Shopee
   // knows — re-read instead of guessing (KB Rule #1).
   const after = await fetchLiveState(ctx);
+  const beforeRows = await prisma.order.findMany({
+    where: { storeId: ctx.store.id, orderId: ctx.order.orderId },
+  });
   await prisma.order.updateMany({
     where: { storeId: ctx.store.id, orderId: ctx.order.orderId },
     data: {
@@ -1669,6 +1703,14 @@ async function respondToCancellation(orderRowId, operation) {
       ...(operation === 'ACCEPT' ? { cancelReason: 'BUYER_REQUEST', isBatchSelected: false } : {}),
     },
   });
+  const afterRows = await prisma.order.findMany({
+    where: { storeId: ctx.store.id, orderId: ctx.order.orderId },
+  });
+  const beforeById = new Map(beforeRows.map(r => [r.id, r]));
+  const respChanges = afterRows
+    .map(r => ({ event: classifyOrderChange(beforeById.get(r.id), r), order: r, previousStatus: beforeById.get(r.id)?.status }))
+    .filter(c => Boolean(c.event));
+  if (respChanges.length > 0) await emitOrderEvents(ctx.store, respChanges);
 
   console.log(`[fulfillment] ${operation === 'ACCEPT' ? 'Accepted' : 'Rejected'} buyer cancellation for ${ctx.order.orderId}`);
   return { orderId: ctx.order.orderId, operation, status: after.orderStatus };
@@ -1706,7 +1748,8 @@ async function refreshTracking(orderRowId) {
     if (trackingNumber && trackingNumber !== ctx.order.trackingNumber) patch.trackingNumber = trackingNumber;
     if (live.packageId && !ctx.order.packageNumber) patch.packageNumber = live.packageId;
     if (Object.keys(patch).length > 0) {
-      await prisma.order.update({ where: { id: orderRowId }, data: patch });
+      const updatedRow = await prisma.order.update({ where: { id: orderRowId }, data: patch });
+      await emitSingleOrderChange(ctx.store, ctx.order, updatedRow);
     }
 
     return { trackingNumber };
@@ -1719,10 +1762,11 @@ async function refreshTracking(orderRowId) {
   const trackingNumber = resp.response?.tracking_number || null;
 
   if (trackingNumber && trackingNumber !== ctx.order.trackingNumber) {
-    await prisma.order.update({
+    const updatedRow = await prisma.order.update({
       where: { id: orderRowId },
       data: { trackingNumber },
     });
+    await emitSingleOrderChange(ctx.store, ctx.order, updatedRow);
   }
 
   return { trackingNumber };
