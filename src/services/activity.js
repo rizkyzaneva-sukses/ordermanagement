@@ -77,6 +77,7 @@ const ACTIONS = {
   'PATCH /api/stores/:id': 'Ubah toko',
   'DELETE /api/stores/:id': 'Hapus toko',
   'POST /api/stores/:id/reconnect': 'Sambungkan ulang toko',
+  'POST /api/stores/:id/analytics-sync': 'Sync analitik TikTok Shop',
   'POST /api/users/': 'Tambah user',
   'PATCH /api/users/:id': 'Ubah user',
   'DELETE /api/users/:id': 'Nonaktifkan user',

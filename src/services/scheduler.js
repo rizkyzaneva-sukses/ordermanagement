@@ -19,6 +19,7 @@ const fulfillmentService = require('./fulfillment.js');
 const tokenService = require('./tokens.js');
 const activity = require('./activity.js');
 const productBoost = require('./productBoost.js');
+const tiktokAnalyticsSync = require('./tiktokAnalyticsSync.js');
 
 // ── Configuration ─────────────────────────────────────────────────────────────
 
@@ -212,6 +213,53 @@ function stopAwbCleanup() {
   }
 }
 
+// ── TikTok Shop Analytics daily sync ──────────────────────────────────────────
+
+const ANALYTICS_SYNC_EVERY_MS =
+  (parseInt(process.env.TIKTOK_ANALYTICS_SYNC_HOURS || '', 10) || 24) * 60 * 60 * 1000;
+const ANALYTICS_INITIAL_DELAY_MS = 2 * 60 * 1000;
+
+let analyticsTimer = null;
+let analyticsInitTimer = null;
+
+/**
+ * Schedule daily TikTok Shop Analytics sync (shop daily, per-video, per-LIVE).
+ * Runs independently of Redis, matching token upkeep and housekeeping.
+ */
+function startAnalyticsSync() {
+  if (analyticsTimer || analyticsInitTimer) return;
+
+  const run = async () => {
+    try {
+      await tiktokAnalyticsSync.syncAllTikTokAnalytics();
+    } catch (err) {
+      console.error('[scheduler] TikTok analytics sweep failed:', err.message);
+    }
+  };
+
+  analyticsInitTimer = setTimeout(() => {
+    analyticsInitTimer = null;
+    run();
+  }, ANALYTICS_INITIAL_DELAY_MS);
+  if (typeof analyticsInitTimer.unref === 'function') analyticsInitTimer.unref();
+
+  analyticsTimer = setInterval(run, ANALYTICS_SYNC_EVERY_MS);
+  if (typeof analyticsTimer.unref === 'function') analyticsTimer.unref();
+
+  console.log(`[scheduler] TikTok analytics sync scheduled every ${ANALYTICS_SYNC_EVERY_MS / 3_600_000}h`);
+}
+
+function stopAnalyticsSync() {
+  if (analyticsInitTimer) {
+    clearTimeout(analyticsInitTimer);
+    analyticsInitTimer = null;
+  }
+  if (analyticsTimer) {
+    clearInterval(analyticsTimer);
+    analyticsTimer = null;
+  }
+}
+
 // ── Startup ───────────────────────────────────────────────────────────────────
 
 /**
@@ -302,6 +350,7 @@ async function start() {
   // when tokens would otherwise be left to expire.
   startTokenRefresh();
   startAwbCleanup();
+  startAnalyticsSync();
   productBoost.start();
 
   if (await waitForRedis(10_000)) {
@@ -385,5 +434,7 @@ module.exports = {
   stopTokenRefresh,
   startAwbCleanup,
   stopAwbCleanup,
+  startAnalyticsSync,
+  stopAnalyticsSync,
 };
 

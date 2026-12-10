@@ -443,6 +443,27 @@ export const GLOSSARY = {
     title: 'Error',
     body: 'Terjadi kesalahan pada koneksi toko ini. Coba "Koneksikan Ulang"; kalau berulang, kirim hasil dari Pengaturan → Cek Sistem ke developer.',
   },
+  // ── Status cakupan Analytics TikTok Shop ──────────────────────────────────
+  'analyticsScope.GRANTED': {
+    title: 'Analytics Aktif',
+    body: 'Toko ini sudah memberi izin Analytics, jadi OrderPro bisa menarik GMV harian toko, GMV per video, dan GMV per LIVE dari TikTok Shop. Tanggal di label adalah hari terakhir yang datanya sudah siap dari TikTok.',
+    hint: 'Angka beberapa hari terakhir masih bisa berubah di sisi TikTok, jadi tiap sync mengulang 4 hari terakhir.',
+  },
+  'analyticsScope.MISSING': {
+    title: 'Belum Ada Izin Analytics',
+    body: 'TikTok menolak permintaan data Analytics untuk toko ini karena izinnya belum diberikan. Selama belum, angka GMV di API analitik dihitung dari tabel pesanan OrderPro (source "orders"), dan data per video/LIVE tidak tersedia.',
+    hint: 'Pastikan cakupan Analytics sudah aktif di Partner Center (OrderPro OMS → Kelola cakupan), lalu klik "Otorisasi Ulang" dan login ke toko ini.',
+  },
+  'analyticsScope.UNKNOWN': {
+    title: 'Analytics Belum Dicek',
+    body: 'OrderPro belum tahu apakah toko ini sudah memberi izin Analytics — biasanya karena toko disambungkan sebelum fitur ini ada. Status akan berubah sendiri setelah sync analitik pertama (otomatis 2 menit setelah server menyala, lalu tiap 24 jam).',
+    hint: 'Klik ikon grafik untuk mengeceknya sekarang.',
+  },
+  'store.syncAnalytics': {
+    title: 'Sync Analytics TikTok',
+    body: 'Menarik data Analytics TikTok Shop untuk toko ini sekarang: GMV harian toko, GMV per video, dan GMV per LIVE. Sync pertama mengambil sampai 60 hari ke belakang dan bisa makan waktu sekitar satu menit.',
+    hint: 'Kalau izin belum diberikan, hasilnya "Belum Ada Izin Analytics" — bukan error diam-diam.',
+  },
   'store.connectShopee': {
     title: 'Login & Hubungkan Toko Shopee',
     body: 'Membuka halaman otorisasi Shopee. Kamu login dengan akun penjual dan memilih toko yang diizinkan; setelah itu tokonya tersambung dan pesanannya mulai ditarik.',

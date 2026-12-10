@@ -54,6 +54,12 @@ const API_SCOPES = [
     label: 'Picu Sinkronisasi',
     description: 'Memicu sinkronisasi pesanan toko dari Shopee / TikTok Shop',
   },
+  {
+    id: 'analytics:read',
+    group: 'Analitik',
+    label: 'Baca Analitik Penjualan & Konten',
+    description: 'Membaca performa toko harian, GMV per video, & GMV per LIVE (read-only, tanpa data pribadi pembeli)',
+  },
 ];
 
 const VALID_SCOPE_IDS = new Set(API_SCOPES.map((s) => s.id));

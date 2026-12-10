@@ -41,6 +41,19 @@ model Store {
   // TikTok Shop API v2 (202309) requires shop_cipher on every shop-scoped call.
   // Returned by GET /authorization/202309/shops after OAuth. Null for Shopee.
   shopCipher        String?
+  // Exact OAuth scopes reported by TikTok `token/get` & `token/refresh` (`granted_scopes`).
+  grantedScopes     String[]  @default([])
+  // UNKNOWN | GRANTED | MISSING — tracks whether `data.shop_analytics.public.read`
+  // has been granted by the merchant so missing scope surfaces explicitly.
+  analyticsScopeStatus String @default("UNKNOWN")
+  // Linked TikTok creator handle (auto-discovered from OFFICIAL_ACCOUNTS analytics
+  // or edited by admin; TikTok Shop auth API does not expose creator user IDs).
+  tiktokUsername    String?
+  tiktokAccountId   String?
+  lastAnalyticsSyncAt     DateTime?
+  lastAnalyticsSyncStatus String? // OK | ERROR | SCOPE_MISSING
+  lastAnalyticsSyncError  String?
+  analyticsLatestDate     String? // YYYY-MM-DD from TikTok `latest_available_date`
   accessToken       String
   refreshToken      String
   tokenExpiry       DateTime
@@ -79,6 +92,9 @@ model Store {
   draftsTo   ProductDraft[] @relation("DraftTarget")
   stockMovements StockMovement[]
   boosts         ProductBoost[]
+  tiktokShopDailyAnalytics  TikTokShopDailyAnalytics[]
+  tiktokVideoDailyAnalytics TikTokVideoDailyAnalytics[]
+  tiktokLiveSessions        TikTokLiveSessionAnalytics[]
 
   @@unique([platform, shopId])
   @@map("stores")
@@ -549,4 +565,112 @@ model WebhookDelivery {
   @@index([status, createdAt])
   @@index([eventId])
   @@map("webhook_deliveries")
+}
+
+// ── TikTok Shop Analytics (202509) ───────────────────────────────────────────
+// All monetary fields use PostgreSQL DECIMAL(18, 2) (never Float) and are
+// serialized as strings (e.g. "1250000.00") in IDR over JSON APIs.
+// `statDate` is the WIB (UTC+7) calendar date (`YYYY-MM-DD`); timestamps are UTC.
+
+model TikTokShopDailyAnalytics {
+  id             String   @id @default(cuid())
+  storeId        String
+  statDate       String   // YYYY-MM-DD (WIB calendar date)
+  currency       String   @default("IDR")
+  gmv            Decimal  @default(0) @db.Decimal(18, 2)
+  gmvVideo       Decimal? @db.Decimal(18, 2)
+  gmvLive        Decimal? @db.Decimal(18, 2)
+  gmvProductCard Decimal? @db.Decimal(18, 2)
+  grossRevenue   Decimal? @db.Decimal(18, 2)
+  refundAmount   Decimal? @db.Decimal(18, 2)
+  orders         Int      @default(0)
+  skuOrders      Int      @default(0)
+  units          Int      @default(0)
+  buyers         Int      @default(0)
+  pageViews      Int?
+  visitors       Int?
+  conversionRate Decimal? @db.Decimal(8, 6)
+  syncedAt       DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+
+  @@unique([storeId, statDate])
+  @@index([storeId, statDate])
+  @@map("tiktok_shop_daily_analytics")
+}
+
+model TikTokVideoDailyAnalytics {
+  id               String    @id @default(cuid())
+  storeId          String
+  videoId          String
+  statDate         String    // YYYY-MM-DD (WIB calendar date of the 1D performance slice)
+  tiktokUsername   String?
+  accountType      String?   // OFFICIAL_ACCOUNTS | MARKETING_ACCOUNTS | AFFILIATE_ACCOUNTS | ALL
+  title            String?
+  postedAt         DateTime? // UTC
+  durationSec      Int?
+  currency         String    @default("IDR")
+  gmv              Decimal   @default(0) @db.Decimal(18, 2)
+  gpm              Decimal?  @db.Decimal(18, 2)
+  orders           Int       @default(0) // sku_orders
+  units            Int       @default(0) // items_sold
+  buyers           Int       @default(0) // avg_customers for 1D slice
+  views            Int       @default(0)
+  clickThroughRate Decimal?  @db.Decimal(8, 6) // raw decimal ratio (0.0528 = 5.28%)
+  productsJson     Json?
+  syncedAt         DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+
+  @@unique([storeId, videoId, statDate])
+  @@index([storeId, statDate])
+  @@index([storeId, videoId])
+  @@map("tiktok_video_daily_analytics")
+}
+
+model TikTokLiveSessionAnalytics {
+  id                    String    @id @default(cuid())
+  storeId               String
+  liveId                String
+  statDate              String    // YYYY-MM-DD (WIB calendar date of startedAt)
+  tiktokUsername        String?
+  accountType           String?
+  title                 String?
+  startedAt             DateTime? // UTC
+  endedAt               DateTime? // UTC
+  currency              String    @default("IDR")
+  gmv                   Decimal   @default(0) @db.Decimal(18, 2)
+  gmv24h                Decimal?  @db.Decimal(18, 2)
+  avgPrice              Decimal?  @db.Decimal(18, 2)
+  orders                Int       @default(0) // sku_orders
+  createdOrders         Int?      // created_sku_orders
+  units                 Int       @default(0) // items_sold
+  buyers                Int       @default(0) // customers
+  productsAdded         Int?
+  differentProductsSold Int?
+  clickToOrderRate      Decimal?  @db.Decimal(8, 6)
+  // interaction_performance (only returned by TikTok for OFFICIAL_ACCOUNTS & MARKETING_ACCOUNTS)
+  viewers               Int?
+  views                 Int?
+  acu                   Int?
+  pcu                   Int?
+  avgViewingDurationSec Decimal?  @db.Decimal(10, 2)
+  clickThroughRate      Decimal?  @db.Decimal(8, 6)
+  productClicks         Int?
+  productImpressions    Int?
+  likes                 Int?
+  comments              Int?
+  shares                Int?
+  newFollowers          Int?
+  syncedAt              DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+
+  @@unique([storeId, liveId])
+  @@index([storeId, statDate])
+  @@index([storeId, startedAt])
+  @@map("tiktok_live_session_analytics")
 }

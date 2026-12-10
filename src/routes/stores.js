@@ -7,6 +7,7 @@ const { authenticate } = require('../middleware/auth');
 const { requireAdmin } = require('../middleware/role');
 const shopeeService = require('../services/shopee');
 const tiktokService = require('../services/tiktok');
+const tiktokAnalyticsSync = require('../services/tiktokAnalyticsSync');
 const { getPendingGrant, consumePendingGrant } = require('../services/tiktokOAuthPending');
 
 const router = express.Router();
@@ -84,6 +85,14 @@ router.get('/', async (req, res) => {
       lastSyncError: store.lastSyncError || null,
       lastSyncAttemptAt: store.lastSyncAttemptAt || null,
       lastSyncAt: store.lastSyncAt || store.updatedAt,
+      grantedScopes: store.grantedScopes || [],
+      analyticsScopeStatus: store.platform === 'TIKTOK' ? (store.analyticsScopeStatus || 'UNKNOWN') : 'NOT_APPLICABLE',
+      tiktokUsername: store.tiktokUsername || null,
+      tiktokAccountId: store.tiktokAccountId || null,
+      lastAnalyticsSyncAt: store.lastAnalyticsSyncAt || null,
+      lastAnalyticsSyncStatus: store.lastAnalyticsSyncStatus || null,
+      lastAnalyticsSyncError: store.lastAnalyticsSyncError || null,
+      analyticsLatestDate: store.analyticsLatestDate || null,
       orderCount: store._count.orders,
       createdAt: store.createdAt,
       updatedAt: store.updatedAt,
@@ -295,6 +304,13 @@ router.post('/tiktok/pending/:token/connect', async (req, res) => {
         where: { platform: 'TIKTOK', shopId: String(shop.id) },
       });
 
+      const scopePatch = Array.isArray(grant.grantedScopes) && grant.grantedScopes.length > 0
+        ? {
+            grantedScopes: grant.grantedScopes,
+            analyticsScopeStatus: grant.analyticsScopeStatus || tiktokService.resolveAnalyticsScopeStatus(grant.grantedScopes),
+          }
+        : { analyticsScopeStatus: 'UNKNOWN' };
+
       let store;
       if (existing) {
         store = await prisma.store.update({
@@ -307,8 +323,9 @@ router.post('/tiktok/pending/:token/connect', async (req, res) => {
             tokenExpiry: grant.tokenExpiry,
             isActive: true,
             needsReconnect: false,
+            ...scopePatch,
           },
-          select: { id: true, name: true, platform: true, shopId: true },
+          select: { id: true, name: true, platform: true, shopId: true, analyticsScopeStatus: true },
         });
       } else {
         store = await prisma.store.create({
@@ -321,8 +338,9 @@ router.post('/tiktok/pending/:token/connect', async (req, res) => {
             refreshToken: encrypt(grant.refreshToken),
             tokenExpiry: grant.tokenExpiry,
             isActive: true,
+            ...scopePatch,
           },
-          select: { id: true, name: true, platform: true, shopId: true },
+          select: { id: true, name: true, platform: true, shopId: true, analyticsScopeStatus: true },
         });
       }
 
@@ -408,7 +426,7 @@ router.post('/', async (req, res) => {
 router.patch('/:id', async (req, res) => {
   try {
     const { id } = req.params;
-    const { name, platform, shopId, shopCipher, accessToken, refreshToken } = req.body;
+    const { name, platform, shopId, shopCipher, accessToken, refreshToken, tiktokUsername, tiktokAccountId } = req.body;
 
     const existing = await prisma.store.findUnique({ where: { id } });
     if (!existing) {
@@ -422,6 +440,14 @@ router.patch('/:id', async (req, res) => {
     if (shopCipher !== undefined) data.shopCipher = shopCipher;
     if (accessToken !== undefined) data.accessToken = encrypt(accessToken);
     if (refreshToken !== undefined) data.refreshToken = encrypt(refreshToken);
+    if (tiktokUsername !== undefined) {
+      const clean = String(tiktokUsername || '').replace(/^@/, '').trim();
+      data.tiktokUsername = clean || null;
+    }
+    if (tiktokAccountId !== undefined) {
+      const clean = String(tiktokAccountId || '').trim();
+      data.tiktokAccountId = clean || null;
+    }
 
     const store = await prisma.store.update({
       where: { id },
@@ -431,6 +457,9 @@ router.patch('/:id', async (req, res) => {
         name: true,
         platform: true,
         shopId: true,
+        tiktokUsername: true,
+        tiktokAccountId: true,
+        analyticsScopeStatus: true,
         isActive: true,
         createdAt: true,
         updatedAt: true,
@@ -440,6 +469,30 @@ router.patch('/:id', async (req, res) => {
     return res.json({ success: true, data: store });
   } catch (err) {
     return res.status(500).json({ success: false, error: 'Failed to update store' });
+  }
+});
+
+/**
+ * POST /:id/analytics-sync
+ * Manually trigger TikTok Shop Analytics sync (shop daily, per-video, per-LIVE)
+ * for one TikTok store. Reports `SCOPE_MISSING` cleanly without crashing.
+ */
+router.post('/:id/analytics-sync', async (req, res) => {
+  try {
+    const store = await prisma.store.findUnique({ where: { id: req.params.id } });
+    if (!store) {
+      return res.status(404).json({ success: false, error: 'Toko tidak ditemukan' });
+    }
+    if (store.platform !== 'TIKTOK') {
+      return res.status(400).json({ success: false, error: 'Sync TikTok Shop Analytics hanya berlaku untuk toko TikTok' });
+    }
+
+    const backfillDays = req.body?.backfillDays ? Number(req.body.backfillDays) : undefined;
+    const result = await tiktokAnalyticsSync.syncStoreAnalytics(store.id, { backfillDays });
+    return res.json({ success: true, data: result });
+  } catch (err) {
+    console.error('[stores] POST /:id/analytics-sync error:', err);
+    return res.status(500).json({ success: false, error: err.message || 'Gagal menjalankan sync analytics TikTok' });
   }
 });
 

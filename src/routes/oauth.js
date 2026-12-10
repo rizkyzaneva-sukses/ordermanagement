@@ -139,6 +139,8 @@ router.get('/tiktok/callback', async (req, res) => {
     }
 
     const tokenExpiry = tiktokService.computeTokenExpiry(tokenData, 24);
+    const grantedScopes = tiktokService.extractGrantedScopes(tokenData);
+    const analyticsScopeStatus = tiktokService.resolveAnalyticsScopeStatus(grantedScopes);
     const shops = await tiktokService.getAuthorizedShops(accessToken);
 
     if (shops.length === 0) {
@@ -150,6 +152,8 @@ router.get('/tiktok/callback', async (req, res) => {
         accessToken,
         refreshToken,
         tokenExpiry,
+        grantedScopes,
+        analyticsScopeStatus,
         shops,
       });
       console.error(`[OAuth TikTok] ${shops.length} authorized shops found — redirecting to shop picker`);
@@ -166,6 +170,10 @@ router.get('/tiktok/callback', async (req, res) => {
       where: { platform: 'TIKTOK', shopId: String(shop.id) },
     });
 
+    const scopePatch = grantedScopes.length > 0
+      ? { grantedScopes, analyticsScopeStatus }
+      : { analyticsScopeStatus: 'UNKNOWN' };
+
     let storeId;
     if (existing) {
       await prisma.store.update({
@@ -178,10 +186,11 @@ router.get('/tiktok/callback', async (req, res) => {
           tokenExpiry,
           isActive: true,
           needsReconnect: false,
+          ...scopePatch,
         },
       });
       storeId = existing.id;
-      console.error(`[OAuth TikTok] Updated existing store ${existing.id} (${shop.name}, shop_id=${shop.id})`);
+      console.error(`[OAuth TikTok] Updated existing store ${existing.id} (${shop.name}, shop_id=${shop.id}, analytics=${scopePatch.analyticsScopeStatus})`);
     } else {
       const created = await prisma.store.create({
         data: {
@@ -193,10 +202,11 @@ router.get('/tiktok/callback', async (req, res) => {
           refreshToken: encrypt(refreshToken),
           tokenExpiry,
           isActive: true,
+          ...scopePatch,
         },
       });
       storeId = created.id;
-      console.error(`[OAuth TikTok] Created new store for ${shop.name} (shop_id=${shop.id})`);
+      console.error(`[OAuth TikTok] Created new store for ${shop.name} (shop_id=${shop.id}, analytics=${scopePatch.analyticsScopeStatus})`);
     }
 
     const scheduler = getScheduler();

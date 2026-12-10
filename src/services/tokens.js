@@ -103,6 +103,7 @@ async function performRefresh(tx, store) {
   let newAccessToken;
   let newRefreshToken;
   let tokenExpiry;
+  let tiktokScopes = null;
 
   if (store.platform === 'SHOPEE') {
     const result = await shopeeService.refreshToken(refreshToken, store.shopId);
@@ -115,6 +116,8 @@ async function performRefresh(tx, store) {
     newAccessToken = result.access_token;
     newRefreshToken = result.refresh_token;
     tokenExpiry = tiktokService.computeTokenExpiry(result, TOKEN_LIFETIME_HOURS.TIKTOK);
+    const extracted = tiktokService.extractGrantedScopes(result);
+    if (extracted.length > 0) tiktokScopes = extracted;
   } else {
     throw new Error(`Store ${store.id}: unsupported platform ${store.platform} for token refresh`);
   }
@@ -128,6 +131,11 @@ async function performRefresh(tx, store) {
     tokenExpiry,
     needsReconnect: false,
   };
+
+  if (tiktokScopes) {
+    data.grantedScopes = tiktokScopes;
+    data.analyticsScopeStatus = tiktokService.resolveAnalyticsScopeStatus(tiktokScopes);
+  }
 
   // The platform has already invalidated the old refresh token, so failing to
   // store the new one locks us out until the merchant re-authorizes.

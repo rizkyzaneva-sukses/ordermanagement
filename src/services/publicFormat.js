@@ -46,16 +46,38 @@ function toIso(val) {
 /** Safe public representation of a Store (never exposes tokens or shopCipher). */
 function formatPublicStore(store) {
   if (!store) return null;
+  const isTikTok = String(store.platform || '').toUpperCase() === 'TIKTOK';
+  const scopeStatus = isTikTok
+    ? (store.analyticsScopeStatus || 'UNKNOWN')
+    : 'NOT_APPLICABLE';
+
   return {
     id: store.id,
     name: store.name,
     platform: store.platform,
     channel: channelFromPlatform(store.platform),
     shopId: store.shopId,
+    shop_id: store.shopId,
     isActive: Boolean(store.isActive),
     lastSyncAt: toIso(store.lastSyncAt),
     lastSyncStatus: store.lastSyncStatus || null,
     needsReconnect: Boolean(store.needsReconnect),
+    tiktok_account: isTikTok
+      ? {
+          username: store.tiktokUsername || null,
+          id: store.tiktokAccountId || null,
+        }
+      : null,
+    analytics_scope_status: scopeStatus,
+    analytics: {
+      scope_status: scopeStatus,
+      has_scope: scopeStatus === 'GRANTED',
+      last_sync_at: toIso(store.lastAnalyticsSyncAt),
+      last_sync_status: store.lastAnalyticsSyncStatus || null,
+      last_sync_error: store.lastAnalyticsSyncError || null,
+      latest_available_date: store.analyticsLatestDate || null,
+    },
+    updated_at: toIso(store.updatedAt || store.lastSyncAt || new Date()),
   };
 }
 

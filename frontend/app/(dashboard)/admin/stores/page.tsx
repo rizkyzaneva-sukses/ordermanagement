@@ -15,6 +15,7 @@ import {
   ArrowRight,
   AlertTriangle,
   Unlink,
+  BarChart3,
 } from 'lucide-react'
 import HelpTip, { HelpTipFor, Labelled } from '@/components/HelpTip'
 
@@ -31,6 +32,12 @@ interface StoreData {
   needsReconnect?: boolean
   lastSyncStatus?: string | null
   lastSyncError?: string | null
+  analyticsScopeStatus?: 'GRANTED' | 'MISSING' | 'UNKNOWN' | 'NOT_APPLICABLE'
+  tiktokUsername?: string | null
+  lastAnalyticsSyncAt?: string | null
+  lastAnalyticsSyncStatus?: string | null
+  lastAnalyticsSyncError?: string | null
+  analyticsLatestDate?: string | null
 }
 
 /** Shopee's own view of who authorized us, against what is stored here. */
@@ -70,6 +77,7 @@ export default function StoresPage() {
   const [loading, setLoading] = useState(true)
   const [connectingPlatform, setConnectingPlatform] = useState<'SHOPEE' | 'TIKTOK' | null>(null)
   const [reconnecting, setReconnecting] = useState<string | null>(null)
+  const [syncingAnalyticsId, setSyncingAnalyticsId] = useState<string | null>(null)
   const [toastMessage, setToastMessage] = useState<string | null>(null)
   const [toastType, setToastType] = useState<'success' | 'error'>('success')
   const [tiktokSelectToken, setTiktokSelectToken] = useState<string | null>(null)
@@ -182,6 +190,34 @@ export default function StoresPage() {
       console.error('Reconnect failed', err)
     } finally {
       setReconnecting(null)
+    }
+  }
+
+  const handleSyncAnalytics = async (store: StoreData) => {
+    setSyncingAnalyticsId(store.id)
+    try {
+      const res = await api.post<any>(`/stores/${store.id}/analytics-sync`, {})
+      const d = res.data
+      if (d?.status === 'SCOPE_MISSING') {
+        setToastMessage(d.error || 'Cakupan Analytics belum diberikan oleh toko ini. Silakan klik Otorisasi Ulang.')
+        setToastType('error')
+      } else if (d?.ok) {
+        setToastMessage(
+          `Sync Analytics ${store.name} selesai: ${d.shopDailyUpserted} hari toko, ${d.videoRowsUpserted} baris video, ${d.liveSessionsUpserted} sesi LIVE (s/d ${d.latestAvailableDate || '-'})`
+        )
+        setToastType('success')
+      } else {
+        setToastMessage(d?.error || `Sync Analytics ${store.name} selesai dengan peringatan`)
+        setToastType('error')
+      }
+      setTimeout(() => setToastMessage(null), 8000)
+      await refreshAll()
+    } catch (err: any) {
+      setToastMessage(err?.response?.data?.error || 'Gagal menjalankan Sync Analytics TikTok')
+      setToastType('error')
+      setTimeout(() => setToastMessage(null), 8000)
+    } finally {
+      setSyncingAnalyticsId(null)
     }
   }
 
@@ -504,6 +540,29 @@ export default function StoresPage() {
         </div>
       )}
 
+      {/* Warning banner when any TikTok store has not granted Analytics scope */}
+      {stores.some((s) => s.platform === 'TIKTOK' && s.analyticsScopeStatus === 'MISSING') && (
+        <div className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5 text-sm text-amber-900 dark:text-amber-200">
+            <AlertTriangle className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-semibold">Ada toko TikTok yang belum memberikan cakupan Analytics</p>
+              <p className="text-xs text-amber-800 dark:text-amber-300 mt-0.5">
+                Pastikan cakupan <code className="font-mono">data.shop_analytics.public.read</code> sudah aktif &amp; dipublikasikan di Partner Center → <strong>OrderPro OMS → Kelola cakupan</strong>, lalu klik <strong>Otorisasi Ulang</strong> pada toko terkait agar data GMV per video &amp; LIVE bisa ditarik.
+              </p>
+            </div>
+          </div>
+          <button
+            onClick={() => handle1ClickConnect('TIKTOK')}
+            disabled={connectingPlatform === 'TIKTOK'}
+            className="btn bg-amber-600 hover:bg-amber-700 text-white text-xs shrink-0"
+          >
+            {connectingPlatform === 'TIKTOK' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Zap className="w-3.5 h-3.5" />}
+            Otorisasi Ulang TikTok
+          </button>
+        </div>
+      )}
+
       {/* Connected Stores Table */}
       <div className="card overflow-hidden">
         <div className="px-6 py-4 border-b border-gray-200 dark:border-slate-700 flex items-center justify-between">
@@ -550,7 +609,14 @@ export default function StoresPage() {
                             <Store className="w-4 h-4 text-gray-500 dark:text-slate-300" />
                           </div>
                           <div className="min-w-0">
-                            <span>{store.name}</span>
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span>{store.name}</span>
+                              {store.platform === 'TIKTOK' && store.tiktokUsername && (
+                                <span className="text-xs font-normal font-mono text-gray-500 dark:text-slate-400">
+                                  @{store.tiktokUsername}
+                                </span>
+                              )}
+                            </div>
                             {/* Recorded by every failed sync but never shown, so
                                 a shop that stopped pulling orders looked the
                                 same as one with nothing to pull. */}
@@ -566,6 +632,14 @@ export default function StoresPage() {
                                 {store.lastSyncError}
                               </p>
                             )}
+                            {store.platform === 'TIKTOK' && store.lastAnalyticsSyncError && (
+                              <p
+                                className="text-xs font-normal text-amber-700 dark:text-amber-400 truncate max-w-[280px]"
+                                title={store.lastAnalyticsSyncError}
+                              >
+                                Analytics: {store.lastAnalyticsSyncError}
+                              </p>
+                            )}
                           </div>
                         </div>
                       </td>
@@ -576,12 +650,48 @@ export default function StoresPage() {
                       </td>
                       <td className="table-cell font-mono text-xs text-gray-500 dark:text-slate-400">{store.shopId}</td>
                       <td className="table-cell">
-                        <div className="flex items-center gap-1">
-                          <span className={`badge ${statusInfo.class}`}>
-                            <StatusIcon className="w-3 h-3 mr-1" />
-                            {statusInfo.label}
-                          </span>
-                          <HelpTipFor prefix="storeStatus" value={store.status} />
+                        <div className="space-y-1">
+                          <div className="flex items-center gap-1">
+                            <span className={`badge ${statusInfo.class}`}>
+                              <StatusIcon className="w-3 h-3 mr-1" />
+                              {statusInfo.label}
+                            </span>
+                            <HelpTipFor prefix="storeStatus" value={store.status} />
+                          </div>
+                          {store.platform === 'TIKTOK' && (
+                            <div>
+                              {store.analyticsScopeStatus === 'GRANTED' ? (
+                                <span
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300"
+                                  title={
+                                    store.analyticsLatestDate
+                                      ? `Cakupan Analytics aktif · data s/d ${store.analyticsLatestDate}`
+                                      : 'Cakupan Analytics aktif'
+                                  }
+                                >
+                                  <BarChart3 className="w-3 h-3" />
+                                  Analytics Aktif{store.analyticsLatestDate ? ` · ${store.analyticsLatestDate}` : ''}
+                                </span>
+                              ) : store.analyticsScopeStatus === 'MISSING' ? (
+                                <span
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300"
+                                  title="Cakupan data.shop_analytics.public.read belum diberikan. Klik Otorisasi Ulang."
+                                >
+                                  <AlertTriangle className="w-3 h-3" />
+                                  Belum Ada Izin Analytics
+                                </span>
+                              ) : (
+                                <span
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-gray-100 text-gray-600 dark:bg-slate-700 dark:text-slate-300"
+                                  title="Klik Sync Analytics atau Otorisasi Ulang untuk memastikan cakupan Analytics"
+                                >
+                                  <BarChart3 className="w-3 h-3" />
+                                  Analytics Belum Dicek
+                                </span>
+                              )}
+                              <HelpTipFor prefix="analyticsScope" value={store.analyticsScopeStatus} />
+                            </div>
+                          )}
                         </div>
                       </td>
                       <td className="table-cell font-medium text-gray-900 dark:text-slate-100">{store.orderCount}</td>
@@ -597,6 +707,34 @@ export default function StoresPage() {
                       </td>
                       <td className="table-cell text-right">
                         <div className="flex items-center justify-end gap-1">
+                          {store.platform === 'TIKTOK' && (
+                            <>
+                              <button
+                                onClick={() => handleSyncAnalytics(store)}
+                                disabled={syncingAnalyticsId === store.id}
+                                className="btn-ghost p-2 text-primary-600 dark:text-primary-400"
+                                title="Sync data Analytics TikTok Shop sekarang"
+                              >
+                                {syncingAnalyticsId === store.id ? (
+                                  <Loader2 className="w-4 h-4 animate-spin" />
+                                ) : (
+                                  <BarChart3 className="w-4 h-4" />
+                                )}
+                              </button>
+                              <HelpTip term="store.syncAnalytics" />
+                              {store.analyticsScopeStatus !== 'GRANTED' && store.status !== 'NEEDS_RECONNECT' && (
+                                <button
+                                  onClick={() => handle1ClickConnect('TIKTOK')}
+                                  disabled={connectingPlatform === 'TIKTOK'}
+                                  className="btn-ghost px-2 py-1.5 text-xs font-medium text-amber-700 dark:text-amber-300 flex items-center gap-1"
+                                  title="Otorisasi ulang TikTok Shop untuk memberikan cakupan Analytics"
+                                >
+                                  <Zap className="w-3.5 h-3.5" />
+                                  Otorisasi Ulang
+                                </button>
+                              )}
+                            </>
+                          )}
                           {/* A store the platform told us to re-authorize
                               cannot be repaired by refreshing the token — that
                               is precisely the call that failed. Sending the

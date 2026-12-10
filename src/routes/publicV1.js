@@ -13,7 +13,7 @@
 const express = require('express');
 const router = express.Router();
 const prisma = require('../prisma/client.js');
-const { authenticateApiKey, requireScope } = require('../middleware/apiKeyAuth.js');
+const { authenticateApiKey, requireScope, requireAnyScope } = require('../middleware/apiKeyAuth.js');
 const {
   API_SCOPES,
   canAccessStore,
@@ -33,8 +33,66 @@ const fulfillmentService = require('../services/fulfillment.js');
 const { syncStore } = require('../services/syncDirect.js');
 const { pushMasterStock } = require('../services/stockPush.js');
 const { syncQueue, hasQueueWorkers } = require('../services/queue.js');
+const tiktokService = require('../services/tiktok.js');
+const {
+  parseDecimalString,
+  decimalToScaledBigInt,
+  scaledBigIntToDecimal,
+  toWibDateString,
+  isValidYmd,
+  addDaysYmd,
+  diffDaysYmd,
+  wibDateRangeToUtc,
+  aggregateOrdersToShopDaily,
+} = require('../services/tiktokAnalyticsSync.js');
 
 const MAX_LIMIT = 200;
+const ANALYTICS_MAX_RANGE_DAYS = 366;
+const ANALYTICS_DEFAULT_LIMIT = 50;
+const ANALYTICS_MAX_LIMIT = 100;
+
+/** Encode/decode opaque base64 cursor for analytics list pagination. */
+function encodeCursor(obj) {
+  return Buffer.from(JSON.stringify(obj), 'utf8').toString('base64url');
+}
+
+function decodeCursor(raw) {
+  if (!raw || typeof raw !== 'string') return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Parse and validate `from` / `to` (`YYYY-MM-DD` WIB) query parameters. */
+function parseAnalyticsDateRange(query = {}) {
+  const todayWib = toWibDateString(new Date());
+  const to = query.to ? String(query.to).trim() : todayWib;
+  const from = query.from ? String(query.from).trim() : addDaysYmd(to, -29);
+
+  if (!isValidYmd(from) || !isValidYmd(to)) {
+    return { error: 'Parameter "from" dan "to" harus berformat YYYY-MM-DD (tanggal kalender WIB)' };
+  }
+  if (from > to) {
+    return { error: 'Parameter "from" tidak boleh lebih besar dari "to"' };
+  }
+  const span = diffDaysYmd(from, to) + 1;
+  if (span > ANALYTICS_MAX_RANGE_DAYS) {
+    return { error: `Rentang tanggal maksimal ${ANALYTICS_MAX_RANGE_DAYS} hari` };
+  }
+  return { from, to, span };
+}
+
+/** Format Decimal or nullable Decimal from Prisma to string with fixed decimals. */
+function fmtMoney(val) {
+  return parseDecimalString(val, 2);
+}
+
+function fmtRate(val) {
+  return parseDecimalString(val, 6);
+}
 
 /**
  * Build a minimal OpenAPI 3.0 document describing `/api/v1/*`.
@@ -59,7 +117,42 @@ router.get('/openapi.json', (req, res) => {
     security: [{ ApiKeyHeader: [] }, { BearerApiKey: [] }],
     paths: {
       '/meta': { get: { summary: 'Test API key, inspect scopes and allowed stores' } },
-      '/stores': { get: { summary: 'List authorized stores (scope: stores:read)' } },
+      '/stores': { get: { summary: 'List authorized stores with TikTok account & analytics scope status (scope: stores:read or analytics:read)' } },
+      '/analytics/shop-daily': {
+        get: {
+          summary: 'Daily shop sales & GMV breakdown in WIB calendar days (scope: analytics:read). Falls back to orders table with source="orders" when Analytics scope is missing.',
+          parameters: [
+            { name: 'store_id', in: 'query', schema: { type: 'string' } },
+            { name: 'from', in: 'query', schema: { type: 'string', format: 'date', description: 'YYYY-MM-DD (WIB, inclusive)' } },
+            { name: 'to', in: 'query', schema: { type: 'string', format: 'date', description: 'YYYY-MM-DD (WIB, inclusive)' } },
+          ],
+        },
+      },
+      '/analytics/videos': {
+        get: {
+          summary: 'Per-video TikTok Shop GMV, orders, units, views, and CTR with cursor pagination (scope: analytics:read). Returns 409 analytics_scope_missing if shop has not granted Analytics scope.',
+          parameters: [
+            { name: 'store_id', in: 'query', schema: { type: 'string' } },
+            { name: 'from', in: 'query', schema: { type: 'string', format: 'date' } },
+            { name: 'to', in: 'query', schema: { type: 'string', format: 'date' } },
+            { name: 'granularity', in: 'query', schema: { type: 'string', enum: ['range', 'daily'], default: 'range' } },
+            { name: 'cursor', in: 'query', schema: { type: 'string' } },
+            { name: 'limit', in: 'query', schema: { type: 'integer', default: 50, maximum: 100 } },
+          ],
+        },
+      },
+      '/analytics/lives': {
+        get: {
+          summary: 'Per-LIVE TikTok Shop session GMV, orders, units, and viewers with cursor pagination (scope: analytics:read). Returns 409 analytics_scope_missing if shop has not granted Analytics scope.',
+          parameters: [
+            { name: 'store_id', in: 'query', schema: { type: 'string' } },
+            { name: 'from', in: 'query', schema: { type: 'string', format: 'date' } },
+            { name: 'to', in: 'query', schema: { type: 'string', format: 'date' } },
+            { name: 'cursor', in: 'query', schema: { type: 'string' } },
+            { name: 'limit', in: 'query', schema: { type: 'integer', default: 50, maximum: 100 } },
+          ],
+        },
+      },
       '/orders': {
         get: {
           summary: 'List orders with pagination and incremental updatedSince filter (scope: orders:read)',
@@ -162,10 +255,12 @@ router.get('/meta', async (req, res) => {
 
 /**
  * GET /api/v1/stores
+ * Accessible with either `stores:read` or `analytics:read`.
  */
-router.get('/stores', requireScope('stores:read'), async (req, res) => {
+router.get('/stores', requireAnyScope('stores:read', 'analytics:read'), async (req, res) => {
   try {
-    const allowed = resolveAllowedStoreIds(req.apiKey, req.query.storeId);
+    const requestedStoreId = req.query.store_id || req.query.storeId;
+    const allowed = resolveAllowedStoreIds(req.apiKey, requestedStoreId);
     if (allowed.forbidden) {
       return res.status(403).json({ success: false, error: 'API key does not have access to this store' });
     }
@@ -186,11 +281,577 @@ router.get('/stores', requireScope('stores:read'), async (req, res) => {
         stores: stores.map(formatPublicStore),
         total: stores.length,
         serverTime: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
       },
     });
   } catch (err) {
     console.error('[publicV1] GET /stores error:', err);
     res.status(500).json({ success: false, error: 'Failed to fetch stores' });
+  }
+});
+
+// ══════════════════════════════════════════════════════════════════════════════
+// Analytics Read-Only Endpoints (scope: analytics:read, ZERO buyer PII)
+// ══════════════════════════════════════════════════════════════════════════════
+
+/**
+ * GET /api/v1/analytics/shop-daily?store_id=&from=YYYY-MM-DD&to=YYYY-MM-DD
+ *
+ * Returns daily shop sales per WIB calendar date.
+ * - Uses TikTok Shop Analytics (`source: "analytics"`) when the store is TikTok
+ *   and has granted `data.shop_analytics.public.read` (with synced rows).
+ * - Falls back automatically to OrderPro's `orders` table (`source: "orders"`)
+ *   when Analytics scope is missing or for Shopee stores.
+ */
+router.get('/analytics/shop-daily', requireScope('analytics:read'), async (req, res) => {
+  try {
+    const requestedStoreId = req.query.store_id || req.query.storeId;
+    const allowed = resolveAllowedStoreIds(req.apiKey, requestedStoreId);
+    if (allowed.forbidden) {
+      return res.status(403).json({ success: false, error: 'API key does not have access to this store' });
+    }
+
+    const range = parseAnalyticsDateRange(req.query);
+    if (range.error) {
+      return res.status(400).json({ success: false, error: range.error });
+    }
+
+    const storeWhere = { isActive: true };
+    if (allowed.storeIds) storeWhere.id = { in: allowed.storeIds };
+    const stores = await prisma.store.findMany({ where: storeWhere, orderBy: { name: 'asc' } });
+
+    if (requestedStoreId && stores.length === 0) {
+      return res.status(404).json({ success: false, error: 'Store not found' });
+    }
+
+    const utcBounds = wibDateRangeToUtc(range.from, range.to);
+    const allRows = [];
+    const storesMeta = [];
+    let latestUpdatedAt = null;
+
+    for (const store of stores) {
+      const canUseTikTokAnalytics =
+        store.platform === 'TIKTOK' && store.analyticsScopeStatus === 'GRANTED';
+
+      let analyticsRows = [];
+      if (canUseTikTokAnalytics) {
+        analyticsRows = await prisma.tikTokShopDailyAnalytics.findMany({
+          where: {
+            storeId: store.id,
+            statDate: { gte: range.from, lte: range.to },
+          },
+          orderBy: { statDate: 'asc' },
+        });
+      }
+
+      if (analyticsRows.length > 0) {
+        for (const r of analyticsRows) {
+          const updIso = (r.updatedAt || r.syncedAt).toISOString();
+          if (!latestUpdatedAt || updIso > latestUpdatedAt) latestUpdatedAt = updIso;
+          allRows.push({
+            store_id: store.id,
+            store_name: store.name,
+            platform: store.platform,
+            date: r.statDate,
+            source: 'analytics',
+            currency: r.currency || 'IDR',
+            gmv: fmtMoney(r.gmv) || '0.00',
+            orders: r.orders,
+            sku_orders: r.skuOrders,
+            units: r.units,
+            buyers: r.buyers,
+            gmv_video: fmtMoney(r.gmvVideo),
+            gmv_live: fmtMoney(r.gmvLive),
+            gmv_product_card: fmtMoney(r.gmvProductCard),
+            gross_revenue: fmtMoney(r.grossRevenue),
+            refund_amount: fmtMoney(r.refundAmount),
+            page_views: r.pageViews,
+            visitors: r.visitors,
+            conversion_rate: fmtRate(r.conversionRate),
+            updated_at: updIso,
+          });
+        }
+        storesMeta.push({
+          store_id: store.id,
+          store_name: store.name,
+          platform: store.platform,
+          source: 'analytics',
+          analytics_scope_status: store.analyticsScopeStatus,
+          latest_available_date: store.analyticsLatestDate || null,
+        });
+      } else {
+        // Fallback: compute from OrderPro's orders table (zero buyer PII selected)
+        const orderRows = await prisma.order.findMany({
+          where: {
+            storeId: store.id,
+            orderDate: utcBounds,
+            status: { notIn: ['CANCELLED', 'UNPAID'] },
+          },
+          select: {
+            orderId: true,
+            buyerUserId: true,
+            status: true,
+            items: true,
+            orderDate: true,
+            updatedAt: true,
+          },
+        });
+
+        const fallbackDays = aggregateOrdersToShopDaily(store, orderRows);
+        for (const d of fallbackDays) {
+          if (!latestUpdatedAt || d.updated_at > latestUpdatedAt) latestUpdatedAt = d.updated_at;
+          allRows.push(d);
+        }
+
+        storesMeta.push({
+          store_id: store.id,
+          store_name: store.name,
+          platform: store.platform,
+          source: 'orders',
+          analytics_scope_status: store.platform === 'TIKTOK' ? (store.analyticsScopeStatus || 'UNKNOWN') : 'NOT_APPLICABLE',
+          fallback_reason: store.platform === 'TIKTOK'
+            ? (store.analyticsScopeStatus === 'GRANTED'
+                ? 'Belum ada data analitik tersinkron untuk rentang ini'
+                : `Cakupan ${tiktokService.ANALYTICS_SCOPE_KEY} belum diberikan oleh toko ini`)
+            : 'Toko Shopee memakai agregasi tabel orders',
+        });
+      }
+    }
+
+    res.json({
+      success: true,
+      data: {
+        range: { from: range.from, to: range.to, timezone: 'Asia/Jakarta' },
+        currency: 'IDR',
+        rows: allRows,
+        stores: storesMeta,
+        metric_definitions: {
+          analytics_gmv: 'TikTok Shop Analytics GMV: total nilai bayar order pada tanggal WIB tersebut, TERMASUK order yang dibatalkan & direfund (definisi resmi TikTok Shop API 202509).',
+          orders_gmv: 'Fallback OrderPro (`source: "orders"`): total `sum(price * quantity)` item dari order terbayar yang TIDAK berstatus CANCELLED atau UNPAID (IN_CANCEL masih ikut). price = harga item setelah diskon penjual; ongkir & voucher platform tidak termasuk. Tanggal = waktu order dibuat (WIB).',
+        },
+        updated_at: latestUpdatedAt || new Date().toISOString(),
+      },
+    });
+  } catch (err) {
+    console.error('[publicV1] GET /analytics/shop-daily error:', err);
+    res.status(500).json({ success: false, error: 'Failed to load shop daily analytics' });
+  }
+});
+
+/**
+ * Helper for `/analytics/videos` and `/analytics/lives`: resolve target TikTok stores
+ * and fail loudly with HTTP 409 `analytics_scope_missing` if Analytics scope was not granted.
+ */
+async function resolveTikTokAnalyticsStores(apiKey, requestedStoreId, checkHasRowsFn) {
+  const allowed = resolveAllowedStoreIds(apiKey, requestedStoreId);
+  if (allowed.forbidden) {
+    return { status: 403, body: { success: false, error: 'API key does not have access to this store' } };
+  }
+
+  const where = { isActive: true, platform: 'TIKTOK' };
+  if (allowed.storeIds) where.id = { in: allowed.storeIds };
+
+  const stores = await prisma.store.findMany({ where, orderBy: { name: 'asc' } });
+  if (requestedStoreId) {
+    if (stores.length === 0) {
+      const anyStore = await prisma.store.findUnique({ where: { id: String(requestedStoreId) }, select: { platform: true } });
+      if (anyStore && anyStore.platform !== 'TIKTOK') {
+        return {
+          status: 400,
+          body: {
+            success: false,
+            code: 'unsupported_platform',
+            error: 'Endpoint analitik video/LIVE hanya tersedia untuk toko TikTok Shop',
+          },
+        };
+      }
+      return { status: 404, body: { success: false, error: 'TikTok store not found' } };
+    }
+  } else if (stores.length === 0) {
+    return { status: 200, stores: [] };
+  }
+
+  const missingStores = [];
+  for (const s of stores) {
+    if (s.analyticsScopeStatus !== 'GRANTED') {
+      const hasData = await checkHasRowsFn(s.id);
+      if (!hasData) missingStores.push(s);
+    }
+  }
+
+  if (missingStores.length > 0 && (requestedStoreId || missingStores.length === stores.length)) {
+    return {
+      status: 409,
+      body: {
+        success: false,
+        code: 'analytics_scope_missing',
+        error: `Cakupan TikTok Shop Analytics (${tiktokService.ANALYTICS_SCOPE_KEY}) belum diberikan oleh toko: ${missingStores.map((s) => s.name).join(', ')}. Aktifkan cakupan di Partner Center lalu otorisasi ulang toko di Kelola Toko.`,
+        required_scope: tiktokService.ANALYTICS_SCOPE_KEY,
+        missing_store_ids: missingStores.map((s) => s.id),
+      },
+    };
+  }
+
+  const eligible = stores.filter((s) => !missingStores.some((m) => m.id === s.id));
+  return { status: 200, stores: eligible, missingStores };
+}
+
+/**
+ * GET /api/v1/analytics/videos?store_id=&from=YYYY-MM-DD&to=YYYY-MM-DD&cursor=&limit=&granularity=
+ */
+router.get('/analytics/videos', requireScope('analytics:read'), async (req, res) => {
+  try {
+    const requestedStoreId = req.query.store_id || req.query.storeId;
+    const range = parseAnalyticsDateRange(req.query);
+    if (range.error) {
+      return res.status(400).json({ success: false, error: range.error });
+    }
+
+    const limit = Math.min(ANALYTICS_MAX_LIMIT, Math.max(1, parseInt(req.query.limit, 10) || ANALYTICS_DEFAULT_LIMIT));
+    const granularity = req.query.granularity === 'daily' ? 'daily' : 'range';
+    const cursorObj = decodeCursor(req.query.cursor);
+    const offset = cursorObj && Number.isInteger(cursorObj.offset) && cursorObj.offset >= 0 ? cursorObj.offset : 0;
+
+    const resolved = await resolveTikTokAnalyticsStores(
+      req.apiKey,
+      requestedStoreId,
+      async (storeId) => (await prisma.tikTokVideoDailyAnalytics.count({ where: { storeId } })) > 0
+    );
+    if (resolved.status !== 200) {
+      return res.status(resolved.status).json(resolved.body);
+    }
+
+    const stores = resolved.stores;
+    if (stores.length === 0) {
+      return res.json({
+        success: true,
+        data: {
+          range: { from: range.from, to: range.to, timezone: 'Asia/Jakarta' },
+          granularity,
+          currency: 'IDR',
+          videos: [],
+          pagination: { limit, next_cursor: null, has_more: false, total: 0 },
+          updated_at: new Date().toISOString(),
+        },
+      });
+    }
+
+    const storeById = new Map(stores.map((s) => [s.id, s]));
+    const storeIds = stores.map((s) => s.id);
+
+    if (granularity === 'daily') {
+      const where = {
+        storeId: { in: storeIds },
+        statDate: { gte: range.from, lte: range.to },
+      };
+      const [rows, total] = await Promise.all([
+        prisma.tikTokVideoDailyAnalytics.findMany({
+          where,
+          orderBy: [{ statDate: 'desc' }, { gmv: 'desc' }, { videoId: 'asc' }],
+          skip: offset,
+          take: limit + 1,
+        }),
+        prisma.tikTokVideoDailyAnalytics.count({ where }),
+      ]);
+
+      const hasMore = rows.length > limit;
+      const pageRows = hasMore ? rows.slice(0, limit) : rows;
+      let latestUpdatedAt = null;
+
+      const videos = pageRows.map((r) => {
+        const updIso = (r.updatedAt || r.syncedAt).toISOString();
+        if (!latestUpdatedAt || updIso > latestUpdatedAt) latestUpdatedAt = updIso;
+        return {
+          store_id: r.storeId,
+          store_name: storeById.get(r.storeId)?.name || null,
+          date: r.statDate,
+          video_id: r.videoId,
+          tiktok_username: r.tiktokUsername || null,
+          tiktok_account_id: null,
+          account_type: r.accountType || null,
+          title: r.title || null,
+          posted_at: r.postedAt ? r.postedAt.toISOString() : null,
+          duration_sec: r.durationSec,
+          currency: r.currency || 'IDR',
+          gmv: fmtMoney(r.gmv) || '0.00',
+          gpm: fmtMoney(r.gpm),
+          orders: r.orders,
+          units: r.units,
+          buyers: r.buyers,
+          views: r.views,
+          click_through_rate: fmtRate(r.clickThroughRate),
+          products: Array.isArray(r.productsJson) ? r.productsJson : [],
+          updated_at: updIso,
+        };
+      });
+
+      return res.json({
+        success: true,
+        data: {
+          range: { from: range.from, to: range.to, timezone: 'Asia/Jakarta' },
+          granularity: 'daily',
+          currency: 'IDR',
+          videos,
+          pagination: {
+            limit,
+            next_cursor: hasMore ? encodeCursor({ offset: offset + limit }) : null,
+            has_more: hasMore,
+            total,
+          },
+          updated_at: latestUpdatedAt || new Date().toISOString(),
+        },
+      });
+    }
+
+    // Default `granularity=range`: aggregate daily slices per (storeId, videoId)
+    const rawRows = await prisma.tikTokVideoDailyAnalytics.findMany({
+      where: {
+        storeId: { in: storeIds },
+        statDate: { gte: range.from, lte: range.to },
+      },
+      orderBy: [{ statDate: 'asc' }, { videoId: 'asc' }],
+    });
+
+    const grouped = new Map();
+    let latestUpdatedAt = null;
+
+    for (const r of rawRows) {
+      const key = `${r.storeId}::${r.videoId}`;
+      const updIso = (r.updatedAt || r.syncedAt).toISOString();
+      if (!latestUpdatedAt || updIso > latestUpdatedAt) latestUpdatedAt = updIso;
+
+      if (!grouped.has(key)) {
+        grouped.set(key, {
+          store_id: r.storeId,
+          store_name: storeById.get(r.storeId)?.name || null,
+          video_id: r.videoId,
+          tiktok_username: r.tiktokUsername || null,
+          tiktok_account_id: null,
+          account_type: r.accountType || null,
+          title: r.title || null,
+          posted_at: r.postedAt ? r.postedAt.toISOString() : null,
+          duration_sec: r.durationSec,
+          currency: r.currency || 'IDR',
+          gmvCents: 0n,
+          orders: 0,
+          units: 0,
+          buyersSum: 0,
+          views: 0,
+          ctrWeightedSum: 0,
+          ctrWeightViews: 0,
+          latestCtr: null,
+          products: Array.isArray(r.productsJson) ? r.productsJson : [],
+          days_count: 0,
+          updated_at: updIso,
+        });
+      }
+
+      const agg = grouped.get(key);
+      agg.gmvCents += decimalToScaledBigInt(r.gmv, 2);
+      agg.orders += r.orders || 0;
+      agg.units += r.units || 0;
+      agg.buyersSum += r.buyers || 0;
+      agg.views += r.views || 0;
+      agg.days_count += 1;
+      if (r.tiktokUsername) agg.tiktok_username = r.tiktokUsername;
+      if (r.title) agg.title = r.title;
+      if (r.postedAt) agg.posted_at = r.postedAt.toISOString();
+      if (r.durationSec != null) agg.duration_sec = r.durationSec;
+      if (Array.isArray(r.productsJson) && r.productsJson.length > 0) agg.products = r.productsJson;
+      if (updIso > agg.updated_at) agg.updated_at = updIso;
+
+      const ctrNum = r.clickThroughRate != null ? Number(r.clickThroughRate) : null;
+      if (ctrNum !== null && Number.isFinite(ctrNum)) {
+        agg.latestCtr = fmtRate(r.clickThroughRate);
+        if ((r.views || 0) > 0) {
+          agg.ctrWeightedSum += ctrNum * r.views;
+          agg.ctrWeightViews += r.views;
+        }
+      }
+    }
+
+    const sorted = [...grouped.values()].sort((a, b) => {
+      if (a.gmvCents !== b.gmvCents) return b.gmvCents > a.gmvCents ? 1 : -1;
+      return a.video_id.localeCompare(b.video_id);
+    });
+
+    const total = sorted.length;
+    const slice = sorted.slice(offset, offset + limit);
+    const hasMore = offset + limit < total;
+
+    const videos = slice.map((agg) => {
+      const gmvStr = scaledBigIntToDecimal(agg.gmvCents, 2);
+      // GPM = GMV per 1,000 views
+      const gpmStr = agg.views > 0
+        ? parseDecimalString((Number(agg.gmvCents) / 100) * 1000 / agg.views, 2)
+        : null;
+      const ctrStr = agg.ctrWeightViews > 0
+        ? parseDecimalString(agg.ctrWeightedSum / agg.ctrWeightViews, 6)
+        : agg.latestCtr;
+
+      return {
+        store_id: agg.store_id,
+        store_name: agg.store_name,
+        video_id: agg.video_id,
+        tiktok_username: agg.tiktok_username,
+        tiktok_account_id: null,
+        account_type: agg.account_type,
+        title: agg.title,
+        posted_at: agg.posted_at,
+        duration_sec: agg.duration_sec,
+        currency: agg.currency,
+        gmv: gmvStr,
+        gpm: gpmStr,
+        orders: agg.orders,
+        units: agg.units,
+        buyers: agg.buyersSum,
+        views: agg.views,
+        click_through_rate: ctrStr,
+        products: agg.products,
+        days_count: agg.days_count,
+        updated_at: agg.updated_at,
+      };
+    });
+
+    res.json({
+      success: true,
+      data: {
+        range: { from: range.from, to: range.to, timezone: 'Asia/Jakarta' },
+        granularity: 'range',
+        currency: 'IDR',
+        videos,
+        pagination: {
+          limit,
+          next_cursor: hasMore ? encodeCursor({ offset: offset + limit }) : null,
+          has_more: hasMore,
+          total,
+        },
+        updated_at: latestUpdatedAt || new Date().toISOString(),
+      },
+    });
+  } catch (err) {
+    console.error('[publicV1] GET /analytics/videos error:', err);
+    res.status(500).json({ success: false, error: 'Failed to load video analytics' });
+  }
+});
+
+/**
+ * GET /api/v1/analytics/lives?store_id=&from=YYYY-MM-DD&to=YYYY-MM-DD&cursor=&limit=
+ */
+router.get('/analytics/lives', requireScope('analytics:read'), async (req, res) => {
+  try {
+    const requestedStoreId = req.query.store_id || req.query.storeId;
+    const range = parseAnalyticsDateRange(req.query);
+    if (range.error) {
+      return res.status(400).json({ success: false, error: range.error });
+    }
+
+    const limit = Math.min(ANALYTICS_MAX_LIMIT, Math.max(1, parseInt(req.query.limit, 10) || ANALYTICS_DEFAULT_LIMIT));
+    const cursorObj = decodeCursor(req.query.cursor);
+    const offset = cursorObj && Number.isInteger(cursorObj.offset) && cursorObj.offset >= 0 ? cursorObj.offset : 0;
+
+    const resolved = await resolveTikTokAnalyticsStores(
+      req.apiKey,
+      requestedStoreId,
+      async (storeId) => (await prisma.tikTokLiveSessionAnalytics.count({ where: { storeId } })) > 0
+    );
+    if (resolved.status !== 200) {
+      return res.status(resolved.status).json(resolved.body);
+    }
+
+    const stores = resolved.stores;
+    if (stores.length === 0) {
+      return res.json({
+        success: true,
+        data: {
+          range: { from: range.from, to: range.to, timezone: 'Asia/Jakarta' },
+          currency: 'IDR',
+          lives: [],
+          pagination: { limit, next_cursor: null, has_more: false, total: 0 },
+          updated_at: new Date().toISOString(),
+        },
+      });
+    }
+
+    const storeById = new Map(stores.map((s) => [s.id, s]));
+    const where = {
+      storeId: { in: stores.map((s) => s.id) },
+      statDate: { gte: range.from, lte: range.to },
+    };
+
+    const [rows, total] = await Promise.all([
+      prisma.tikTokLiveSessionAnalytics.findMany({
+        where,
+        orderBy: [{ startedAt: 'desc' }, { liveId: 'asc' }],
+        skip: offset,
+        take: limit + 1,
+      }),
+      prisma.tikTokLiveSessionAnalytics.count({ where }),
+    ]);
+
+    const hasMore = rows.length > limit;
+    const pageRows = hasMore ? rows.slice(0, limit) : rows;
+    let latestUpdatedAt = null;
+
+    const lives = pageRows.map((r) => {
+      const updIso = (r.updatedAt || r.syncedAt).toISOString();
+      if (!latestUpdatedAt || updIso > latestUpdatedAt) latestUpdatedAt = updIso;
+      return {
+        store_id: r.storeId,
+        store_name: storeById.get(r.storeId)?.name || null,
+        date: r.statDate,
+        live_id: r.liveId,
+        tiktok_username: r.tiktokUsername || null,
+        tiktok_account_id: null,
+        account_type: r.accountType || null,
+        title: r.title || null,
+        started_at: r.startedAt ? r.startedAt.toISOString() : null,
+        ended_at: r.endedAt ? r.endedAt.toISOString() : null,
+        currency: r.currency || 'IDR',
+        gmv: fmtMoney(r.gmv) || '0.00',
+        gmv_24h: fmtMoney(r.gmv24h),
+        avg_price: fmtMoney(r.avgPrice),
+        orders: r.orders,
+        created_orders: r.createdOrders,
+        units: r.units,
+        buyers: r.buyers,
+        viewers: r.viewers,
+        views: r.views,
+        acu: r.acu,
+        pcu: r.pcu,
+        avg_viewing_duration_sec: fmtMoney(r.avgViewingDurationSec),
+        click_through_rate: fmtRate(r.clickThroughRate),
+        click_to_order_rate: fmtRate(r.clickToOrderRate),
+        product_clicks: r.productClicks,
+        product_impressions: r.productImpressions,
+        likes: r.likes,
+        comments: r.comments,
+        shares: r.shares,
+        new_followers: r.newFollowers,
+        products_added: r.productsAdded,
+        different_products_sold: r.differentProductsSold,
+        updated_at: updIso,
+      };
+    });
+
+    res.json({
+      success: true,
+      data: {
+        range: { from: range.from, to: range.to, timezone: 'Asia/Jakarta' },
+        currency: 'IDR',
+        lives,
+        pagination: {
+          limit,
+          next_cursor: hasMore ? encodeCursor({ offset: offset + limit }) : null,
+          has_more: hasMore,
+          total,
+        },
+        updated_at: latestUpdatedAt || new Date().toISOString(),
+      },
+    });
+  } catch (err) {
+    console.error('[publicV1] GET /analytics/lives error:', err);
+    res.status(500).json({ success: false, error: 'Failed to load LIVE analytics' });
   }
 });
 

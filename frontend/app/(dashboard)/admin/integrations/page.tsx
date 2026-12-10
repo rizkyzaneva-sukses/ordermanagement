@@ -494,6 +494,7 @@ export default function IntegrationsPage() {
 
   const curlMetaSnippet = `curl -H "X-API-Key: op_live_YOUR_KEY" \\\n  "${apiBaseUrl}/meta"`
   const curlOrdersSnippet = `curl -H "X-API-Key: op_live_YOUR_KEY" \\\n  "${apiBaseUrl}/orders?updatedSince=2026-12-01T00:00:00Z&sort=updated_asc&limit=100"`
+  const curlAnalyticsSnippet = `# 1. Daftar toko & status cakupan Analytics\ncurl -H "X-API-Key: op_live_YOUR_KEY" \\\n  "${apiBaseUrl}/stores"\n\n# 2. Performa toko harian (WIB, IDR string decimal)\ncurl -H "X-API-Key: op_live_YOUR_KEY" \\\n  "${apiBaseUrl}/analytics/shop-daily?from=2026-12-01&to=2026-12-09"\n\n# 3. Performa per Video & per LIVE (cursor pagination)\ncurl -H "X-API-Key: op_live_YOUR_KEY" \\\n  "${apiBaseUrl}/analytics/videos?store_id=STORE_ID&from=2026-12-01&to=2026-12-09"\ncurl -H "X-API-Key: op_live_YOUR_KEY" \\\n  "${apiBaseUrl}/analytics/lives?store_id=STORE_ID&from=2026-12-01&to=2026-12-09"`
   const verifySnippet = `import crypto from 'crypto'
 
 export function verifyOrderProWebhook(rawBody: string, headers: Headers, secret: string) {
@@ -930,7 +931,10 @@ export function verifyOrderProWebhook(rawBody: string, headers: Headers, secret:
                     <tbody className="divide-y divide-gray-200 dark:divide-slate-700 text-gray-700 dark:text-slate-200">
                       {[
                         ['GET', '/meta', '(any valid key)', 'Tes koneksi API Key, cek scope & daftar toko yang diizinkan'],
-                        ['GET', '/stores', 'stores:read', 'Daftar toko aktif terhubung beserta status sinkron terakhir'],
+                        ['GET', '/stores', 'stores:read atau analytics:read', 'Daftar toko aktif, shop_id, akun TikTok terhubung (username), & status cakupan Analytics'],
+                        ['GET', '/analytics/shop-daily', 'analytics:read', 'Performa toko harian (WIB): gmv, orders, units, buyers, gmv_video, gmv_live, gmv_product_card, refund_amount. Otomatis fallback ke tabel orders (source="orders") jika cakupan Analytics belum diberikan'],
+                        ['GET', '/analytics/videos', 'analytics:read', 'GMV, orders, units, buyers, views, CTR per video TikTok (dukung granularity=range|daily & cursor pagination; balas 409 analytics_scope_missing jika izin belum aktif)'],
+                        ['GET', '/analytics/lives', 'analytics:read', 'GMV, 24h GMV, orders, units, buyers, viewers, views, ACU, PCU per sesi LIVE TikTok (cursor pagination; balas 409 analytics_scope_missing jika izin belum aktif)'],
                         ['GET', '/orders', 'orders:read', 'Tarik pesanan (dukung updatedSince, dateFrom, dateTo, status, platform, storeId, page, limit)'],
                         ['GET', '/orders/:id', 'orders:read', 'Detail satu pesanan (bisa pakai ID internal atau No. Pesanan marketplace)'],
                         ['POST', '/orders/:id/sync', 'orders:write', 'Sinkron ulang satu pesanan langsung ke Shopee/TikTok'],
@@ -962,11 +966,92 @@ export function verifyOrderProWebhook(rawBody: string, headers: Headers, secret:
                 </div>
               </div>
 
+              {/* Analytics metric definitions & TikTok API 202509 transparency */}
+              <div className="bg-white dark:bg-slate-800 rounded-xl border border-gray-200 dark:border-slate-700 p-5 space-y-4">
+                <div>
+                  <h2 className="text-base font-semibold text-gray-900 dark:text-slate-100">
+                    Definisi Metrik Analitik &amp; Keterbatasan TikTok Shop API (202509)
+                  </h2>
+                  <p className="text-xs text-gray-500 dark:text-slate-400 mt-0.5">
+                    Semua nilai uang berformat string 2 desimal (contoh <code className="font-mono">&quot;1250000.00&quot;</code>) dalam mata uang <strong>IDR</strong> (disimpan sebagai <code className="font-mono">DECIMAL(18,2)</code>). Tanggal harian memakai kalender <strong>WIB (UTC+7)</strong>; seluruh timestamp dalam <strong>UTC ISO-8601</strong>. Tidak ada data pribadi pembeli (nama/alamat/telepon) di endpoint analitik.
+                  </p>
+                </div>
+
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs border border-gray-200 dark:border-slate-700 rounded-lg">
+                    <thead className="bg-gray-50 dark:bg-slate-900/50 text-gray-500 dark:text-slate-400 uppercase">
+                      <tr>
+                        <th className="px-3 py-2">Metrik / Field</th>
+                        <th className="px-3 py-2">Definisi &amp; Sumber Resmi</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-gray-200 dark:divide-slate-700 text-gray-700 dark:text-slate-200">
+                      <tr>
+                        <td className="px-3 py-2 font-mono font-semibold whitespace-nowrap">gmv (source: &quot;analytics&quot;)</td>
+                        <td className="px-3 py-2">
+                          Dari <code className="font-mono">GET /analytics/202509/shop/performance</code> (<code className="font-mono">sales.gmv.overall.amount</code>): total nilai bayar pesanan pada tanggal WIB tersebut — <strong>SUDAH TERMASUK pesanan yang dibatalkan &amp; direfund</strong> (sesuai definisi resmi TikTok Seller Center). Nilai refund tersedia terpisah di <code className="font-mono">refund_amount</code>.
+                        </td>
+                      </tr>
+                      <tr>
+                        <td className="px-3 py-2 font-mono font-semibold whitespace-nowrap">gmv (source: &quot;orders&quot;)</td>
+                        <td className="px-3 py-2">
+                          Fallback otomatis dari tabel <code className="font-mono">orders</code> OrderPro saat toko TikTok belum memberikan cakupan <code className="font-mono">data.shop_analytics.public.read</code> (atau untuk toko Shopee): <code className="font-mono">sum(price * quantity)</code> dari order terbayar yang <strong>TIDAK</strong> berstatus <code className="font-mono">CANCELLED</code> atau <code className="font-mono">UNPAID</code> (order yang sedang diajukan batal, <code className="font-mono">IN_CANCEL</code>, masih ikut dihitung). <code className="font-mono">price</code> = harga item setelah diskon penjual; ongkir dan voucher platform tidak termasuk. Tanggal mengikuti waktu order dibuat (WIB). Atribusi sumber (<code className="font-mono">gmv_video</code>, <code className="font-mono">gmv_live</code>, <code className="font-mono">gmv_product_card</code>) dan <code className="font-mono">refund_amount</code> bernilai <code className="font-mono">null</code>.
+                        </td>
+                      </tr>
+                      <tr>
+                        <td className="px-3 py-2 font-mono font-semibold whitespace-nowrap">gmv_video / gmv_live / gmv_product_card</td>
+                        <td className="px-3 py-2">
+                          Rincian GMV harian dari <code className="font-mono">sales.gmv.breakdowns[]</code> (<code className="font-mono">VIDEO</code>, <code className="font-mono">LIVE</code>, <code className="font-mono">PRODUCT_CARD</code>) — sama-sama mengikuti definisi GMV TikTok (termasuk order batal/refund).
+                        </td>
+                      </tr>
+                      <tr>
+                        <td className="px-3 py-2 font-mono font-semibold whitespace-nowrap">orders / units / buyers</td>
+                        <td className="px-3 py-2">
+                          Pada <code className="font-mono">shop-daily</code>: <code className="font-mono">orders_count</code> (order terbayar), <code className="font-mono">items_sold</code> (total unit), <code className="font-mono">avg_customers_count</code> (pembeli unik harian pada interval 1D). Pada <code className="font-mono">videos</code> &amp; <code className="font-mono">lives</code>: <code className="font-mono">sku_orders</code> (paid SKU orders), <code className="font-mono">items_sold</code>, <code className="font-mono">avg_customers</code> / <code className="font-mono">customers</code>. Pada <code className="font-mono">videos</code> mode <code className="font-mono">granularity=range</code>, <code className="font-mono">buyers</code> adalah <strong>jumlah pembeli harian yang dijumlahkan</strong> — pembeli yang sama di dua hari berbeda terhitung dua kali.
+                        </td>
+                      </tr>
+                      <tr>
+                        <td className="px-3 py-2 font-mono font-semibold whitespace-nowrap">click_through_rate / conversion_rate</td>
+                        <td className="px-3 py-2">
+                          Rasio desimal mentah sesuai TikTok API (contoh <code className="font-mono">&quot;0.052800&quot;</code> = 5,28%).
+                        </td>
+                      </tr>
+                      <tr>
+                        <td className="px-3 py-2 font-mono font-semibold whitespace-nowrap">Jeda &amp; Batas Histori</td>
+                        <td className="px-3 py-2">
+                          TikTok mengembalikan <code className="font-mono">latest_available_date</code> (tanggal terakhir yang datanya sudah siap); data setelah tanggal itu belum ada. Lama jedanya tidak tertulis di spesifikasi API, jadi sync harian otomatis mengulang 4 hari terakhir untuk menangkap angka yang masih berubah. Backfill awal: 60 hari untuk toko harian &amp; LIVE (batas maksimum satu request), 30 hari untuk video (bisa diubah lewat <code className="font-mono">TIKTOK_ANALYTICS_VIDEO_BACKFILL_DAYS</code>, maks 60).
+                        </td>
+                      </tr>
+                      <tr>
+                        <td className="px-3 py-2 font-mono font-semibold whitespace-nowrap">Tidak Tersedia di API TikTok</td>
+                        <td className="px-3 py-2">
+                          (1) <code className="font-mono">tiktok_account_id</code> (ID user kreator) tidak dikembalikan oleh <code className="font-mono">GetAuthorizedShops</code>, <code className="font-mono">GetShopCreators</code>, maupun endpoint Analytics (yang tersedia: <code className="font-mono">tiktok_username</code>). (2) Endpoint list <code className="font-mono">shop_videos/performance</code> tidak menyertakan <code className="font-mono">product_clicks</code> maupun <code className="font-mono">conversion_rate</code>. (3) Pada <code className="font-mono">shop_lives/performance</code>, metrik interaksi (<code className="font-mono">viewers</code>, <code className="font-mono">views</code>, <code className="font-mono">acu</code>, <code className="font-mono">pcu</code>, <code className="font-mono">likes</code>, <code className="font-mono">comments</code>, <code className="font-mono">shares</code>) hanya dikembalikan TikTok untuk akun <code className="font-mono">OFFICIAL_ACCOUNTS</code> &amp; <code className="font-mono">MARKETING_ACCOUNTS</code> (null untuk affiliate).
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
               {/* Code snippets */}
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                 <div className="bg-white dark:bg-slate-800 rounded-xl border border-gray-200 dark:border-slate-700 p-4 space-y-3">
                   <div className="flex items-center justify-between">
-                    <h3 className="text-sm font-semibold text-gray-900 dark:text-slate-100">Contoh Request cURL</h3>
+                    <h3 className="text-sm font-semibold text-gray-900 dark:text-slate-100">Contoh Request Analitik (Social Command)</h3>
+                    <button
+                      onClick={() => copyText('curlAnalytics', curlAnalyticsSnippet)}
+                      className="inline-flex items-center gap-1 text-xs text-primary-600 dark:text-primary-400 hover:underline"
+                    >
+                      {copiedKey === 'curlAnalytics' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                      Salin
+                    </button>
+                  </div>
+                  <pre className="p-3 rounded-lg bg-slate-900 text-slate-100 text-xs font-mono overflow-x-auto">{curlAnalyticsSnippet}</pre>
+                </div>
+
+                <div className="bg-white dark:bg-slate-800 rounded-xl border border-gray-200 dark:border-slate-700 p-4 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-sm font-semibold text-gray-900 dark:text-slate-100">Contoh Request Pesanan &amp; Meta</h3>
                     <button
                       onClick={() => copyText('curlOrders', curlOrdersSnippet)}
                       className="inline-flex items-center gap-1 text-xs text-primary-600 dark:text-primary-400 hover:underline"
@@ -978,7 +1063,7 @@ export function verifyOrderProWebhook(rawBody: string, headers: Headers, secret:
                   <pre className="p-3 rounded-lg bg-slate-900 text-slate-100 text-xs font-mono overflow-x-auto">{curlMetaSnippet}{'\n\n'}{curlOrdersSnippet}</pre>
                 </div>
 
-                <div className="bg-white dark:bg-slate-800 rounded-xl border border-gray-200 dark:border-slate-700 p-4 space-y-3">
+                <div className="bg-white dark:bg-slate-800 rounded-xl border border-gray-200 dark:border-slate-700 p-4 space-y-3 lg:col-span-2">
                   <div className="flex items-center justify-between">
                     <h3 className="text-sm font-semibold text-gray-900 dark:text-slate-100">Verifikasi Signature Webhook (HMAC-SHA256)</h3>
                     <button
@@ -1079,7 +1164,14 @@ export function verifyOrderProWebhook(rawBody: string, headers: Headers, secret:
                   <label className="text-sm font-medium text-gray-700 dark:text-slate-200">
                     Hak Akses (Scopes)
                   </label>
-                  <div className="flex gap-1.5">
+                  <div className="flex flex-wrap gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setKeyScopes(['stores:read', 'analytics:read'])}
+                      className="text-[11px] px-2 py-0.5 rounded border border-emerald-300 dark:border-emerald-700 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40"
+                    >
+                      Analitik (Social Command)
+                    </button>
                     <button
                       type="button"
                       onClick={() => setKeyScopes(['stores:read', 'orders:read', 'products:read'])}

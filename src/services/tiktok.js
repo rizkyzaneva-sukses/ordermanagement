@@ -39,7 +39,74 @@ const MAX_RETRY_ATTEMPTS = 3;
 /** Confirmed TikTok Shop rate-limit error codes (QPS / throttling). */
 const RATE_LIMIT_CODES = new Set([36009002, 36009004, 106008]);
 /** Transient platform error codes safe to retry on non-auth calls. */
-const TRANSIENT_CODES = new Set([36009001, 36009009, 106001, 500]);
+const TRANSIENT_CODES = new Set([36009001, 36009009, 500]);
+/**
+ * TikTok Shop Analytics read scope (Partner Center: "TikTok Shop Analytics",
+ * scope ID 948484). Offered to "Penjual TikTok Shop" (in-house) apps; NOT in
+ * the 25 scopes of the OMS/WMS-category app "OrderPro OMS" (checked 10 Dec 2026).
+ */
+const ANALYTICS_SCOPE_KEY = 'data.shop_analytics.public.read';
+/** Error codes that signal missing OAuth scope / endpoint permission. */
+const SCOPE_PERMISSION_CODES = new Set([105003, 105004, 106001, 106002, 36009005]);
+
+/**
+ * Extract normalized `granted_scopes` array from TikTok `token/get` or `token/refresh`.
+ * @param {Object|null|undefined} tokenData
+ * @returns {string[]}
+ */
+function extractGrantedScopes(tokenData) {
+  const raw = tokenData?.granted_scopes;
+  if (Array.isArray(raw)) {
+    return [...new Set(raw.map((s) => String(s || '').trim()).filter(Boolean))];
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    return [...new Set(raw.split(',').map((s) => s.trim()).filter(Boolean))];
+  }
+  return [];
+}
+
+/**
+ * Resolve `Store.analyticsScopeStatus` from a `granted_scopes` list.
+ * Returns:
+ *   - 'GRANTED' if `data.shop_analytics.public.read` (or any shop analytics scope) is present
+ *   - 'MISSING' if TikTok reported non-empty granted_scopes without it
+ *   - 'UNKNOWN' if granted_scopes was absent/empty (legacy connection)
+ *
+ * @param {string[]} grantedScopes
+ * @returns {'GRANTED'|'MISSING'|'UNKNOWN'}
+ */
+function resolveAnalyticsScopeStatus(grantedScopes = []) {
+  if (!Array.isArray(grantedScopes) || grantedScopes.length === 0) return 'UNKNOWN';
+  // Key confirmed in Partner Center 10 Dec 2026 ("TikTok Shop Analytics",
+  // scope ID 948484), but it is offered only to some app categories and is not
+  // in the OAS, so accept any scope naming analytics. A too-narrow match would
+  // mark a store MISSING on every token refresh and flip it back on next sync.
+  const hasAnalytics = grantedScopes.some((s) => String(s).toLowerCase().includes('analytics'));
+  return hasAnalytics ? 'GRANTED' : 'MISSING';
+}
+
+/**
+ * Detect whether a TikTok API error indicates that the shop has not granted
+ * the Analytics scope (`data.shop_analytics.public.read`).
+ * Never misclassifies rate-limit errors.
+ *
+ * @param {unknown} err
+ * @returns {boolean}
+ */
+function isAnalyticsScopeMissingError(err) {
+  if (!err || err instanceof TikTokRateLimitError) return false;
+  const code = err.code != null ? Number(err.code) : null;
+  const httpStatus = err.httpStatus != null ? Number(err.httpStatus) : null;
+  const msg = String(err.tiktokMessage || err.message || '');
+  if (httpStatus === 403) return true;
+  if (/scope|permission|no\s+access|not\s+authorized|unauthorized\s+api|has\s+not\s+authorized|insufficient\s+authorization/i.test(msg)) {
+    return true;
+  }
+  if (code !== null && SCOPE_PERMISSION_CODES.has(code) && !/rate\s*limit|too\s*many/i.test(msg)) {
+    return true;
+  }
+  return false;
+}
 
 class TikTokApiError extends Error {
   constructor(message, { code = null, requestId = null, httpStatus = null, path = null, tiktokMessage = null } = {}) {
@@ -294,7 +361,18 @@ class TiktokService {
    * @param {string} [opts.shopCipher='']  - Required on shop-scoped v202309 endpoints
    * @returns {Promise<Object>} The `data` payload from TikTok's JSON response
    */
-  async _request(method, path, { params = {}, body = null, accessToken = '', shopCipher = '' } = {}) {
+  async _request(
+    method,
+    path,
+    {
+      params = {},
+      body = null,
+      accessToken = '',
+      shopCipher = '',
+      maxAttempts = MAX_RETRY_ATTEMPTS,
+      retryOnRateLimit = true,
+    } = {}
+  ) {
     this._requireCredentials();
 
     const upperMethod = method.toUpperCase();
@@ -311,8 +389,9 @@ class TiktokService {
       return Math.round(base * (0.5 + Math.random() * 0.5));
     };
 
+    const attemptsLimit = Math.max(1, Number(maxAttempts) || MAX_RETRY_ATTEMPTS);
     let lastError;
-    for (let attempt = 1; attempt <= MAX_RETRY_ATTEMPTS; attempt++) {
+    for (let attempt = 1; attempt <= attemptsLimit; attempt++) {
       // Re-sign on every attempt so the timestamp stays fresh
       const url = this._buildUrl(path, queryParams, rawBody);
       const headers = {
@@ -372,7 +451,8 @@ class TiktokService {
         return data.data ?? {};
       } catch (err) {
         lastError = err;
-        const canRetry = attempt < MAX_RETRY_ATTEMPTS && (err instanceof TikTokRateLimitError || err.isTransient === true);
+        const rateLimitRetryable = err instanceof TikTokRateLimitError && retryOnRateLimit;
+        const canRetry = attempt < attemptsLimit && (rateLimitRetryable || err.isTransient === true);
         if (!canRetry) throw err;
 
         const delay = (err instanceof TikTokRateLimitError && err.retryAfterMs)
@@ -797,6 +877,171 @@ class TiktokService {
       tracking: Array.isArray(data.tracking) ? data.tracking : [],
     };
   }
+
+  // ─── Seller Creators (202407) ───────────────────────────────────────────────
+
+  /**
+   * Retrieve creators bound to a shop (`GET /seller/202407/shop_creators`).
+   * Note from official OAS: currently returns `binding_status` and `type`
+   * (`OFFICIAL` | `MARKETING`) — does NOT expose TikTok creator username or ID.
+   */
+  async getShopCreators(accessToken, shopCipher) {
+    if (!shopCipher) throw new Error('TikTok shop_cipher is required');
+    const data = await this._request('GET', '/seller/202407/shop_creators', {
+      accessToken,
+      shopCipher,
+      maxAttempts: 2,
+      retryOnRateLimit: false,
+    });
+    return {
+      shopCreators: Array.isArray(data.shop_creators) ? data.shop_creators : [],
+    };
+  }
+
+  // ─── Analytics (202509) ─────────────────────────────────────────────────────
+  // Scope required: `data.shop_analytics.public.read`
+  // All analytics methods disable aggressive 429 retries (`retryOnRateLimit: false`)
+  // and let the daily sync loop pace requests politely.
+
+  /**
+   * Shop-level sales & traffic performance (`GET /analytics/202509/shop/performance`).
+   *
+   * Official OAS params:
+   *   - `start_date_ge`: YYYY-MM-DD (inclusive, shop registered timezone = WIB for ID)
+   *   - `end_date_lt`:   YYYY-MM-DD (exclusive, max 60 days from start_date_ge)
+   *   - `granularity`:   'ALL' | '1D'
+   *   - `currency`:      'LOCAL' | 'USD'
+   */
+  async getShopPerformance(
+    accessToken,
+    shopCipher,
+    { startDateGe, endDateLt, granularity = '1D', currency = 'LOCAL' } = {}
+  ) {
+    if (!shopCipher) throw new Error('TikTok shop_cipher is required');
+    if (!startDateGe || !endDateLt) throw new Error('startDateGe and endDateLt (YYYY-MM-DD) are required');
+
+    const data = await this._request('GET', '/analytics/202509/shop/performance', {
+      accessToken,
+      shopCipher,
+      params: {
+        start_date_ge: startDateGe,
+        end_date_lt: endDateLt,
+        granularity,
+        currency,
+      },
+      maxAttempts: 2,
+      retryOnRateLimit: false,
+    });
+
+    return {
+      latestAvailableDate: data.latest_available_date || null,
+      intervals: Array.isArray(data.performance?.intervals) ? data.performance.intervals : [],
+    };
+  }
+
+  /**
+   * Paginated shop video performance list (`GET /analytics/202509/shop_videos/performance`).
+   *
+   * Official OAS params:
+   *   - `start_date_ge`, `end_date_lt` (YYYY-MM-DD, max 60 days)
+   *   - `page_size` (1–100), `page_token`
+   *   - `sort_field` (gmv|gpm|avg_customers|sku_orders|items_sold|views|click_through_rate)
+   *   - `sort_order` (ASC|DESC), `currency` (LOCAL|USD)
+   *   - `account_type` (ALL|OFFICIAL_ACCOUNTS|MARKETING_ACCOUNTS|AFFILIATE_ACCOUNTS)
+   */
+  async getShopVideoPerformanceList(
+    accessToken,
+    shopCipher,
+    {
+      startDateGe,
+      endDateLt,
+      pageSize = 100,
+      pageToken = '',
+      sortField = 'gmv',
+      sortOrder = 'DESC',
+      currency = 'LOCAL',
+      accountType = 'ALL',
+    } = {}
+  ) {
+    if (!shopCipher) throw new Error('TikTok shop_cipher is required');
+    if (!startDateGe || !endDateLt) throw new Error('startDateGe and endDateLt (YYYY-MM-DD) are required');
+
+    const params = {
+      start_date_ge: startDateGe,
+      end_date_lt: endDateLt,
+      page_size: Math.min(100, Math.max(1, Number(pageSize) || 100)),
+      sort_field: sortField,
+      sort_order: sortOrder,
+      currency,
+      account_type: accountType,
+    };
+    if (pageToken) params.page_token = String(pageToken);
+
+    const data = await this._request('GET', '/analytics/202509/shop_videos/performance', {
+      accessToken,
+      shopCipher,
+      params,
+      maxAttempts: 2,
+      retryOnRateLimit: false,
+    });
+
+    return {
+      latestAvailableDate: data.latest_available_date || null,
+      videos: Array.isArray(data.videos) ? data.videos : [],
+      nextPageToken: data.next_page_token || '',
+      totalCount: Number(data.total_count) || 0,
+    };
+  }
+
+  /**
+   * Paginated shop LIVE stream session performance list (`GET /analytics/202509/shop_lives/performance`).
+   *
+   * Official OAS note: `interaction_performance` (viewers, views, acu, pcu, likes,
+   * comments, shares, etc.) is returned ONLY for OFFICIAL_ACCOUNTS and MARKETING_ACCOUNTS.
+   */
+  async getShopLivePerformanceList(
+    accessToken,
+    shopCipher,
+    {
+      startDateGe,
+      endDateLt,
+      pageSize = 100,
+      pageToken = '',
+      sortField = 'gmv',
+      sortOrder = 'DESC',
+      currency = 'LOCAL',
+      accountType = 'ALL',
+    } = {}
+  ) {
+    if (!shopCipher) throw new Error('TikTok shop_cipher is required');
+    if (!startDateGe || !endDateLt) throw new Error('startDateGe and endDateLt (YYYY-MM-DD) are required');
+
+    const params = {
+      start_date_ge: startDateGe,
+      end_date_lt: endDateLt,
+      page_size: Math.min(100, Math.max(1, Number(pageSize) || 100)),
+      sort_field: sortField,
+      sort_order: sortOrder,
+      currency,
+      account_type: accountType,
+    };
+    if (pageToken) params.page_token = String(pageToken);
+
+    const data = await this._request('GET', '/analytics/202509/shop_lives/performance', {
+      accessToken,
+      shopCipher,
+      params,
+      maxAttempts: 2,
+      retryOnRateLimit: false,
+    });
+
+    return {
+      latestAvailableDate: data.latest_available_date || null,
+      sessions: Array.isArray(data.live_stream_sessions) ? data.live_stream_sessions : [],
+      nextPageToken: data.next_page_token || '',
+      totalCount: Number(data.total_count) || 0,
+    };
+  }
 }
 
 const instance = new TiktokService();
@@ -805,6 +1050,10 @@ module.exports = instance;
 module.exports.TiktokService = TiktokService;
 module.exports.TikTokApiError = TikTokApiError;
 module.exports.TikTokRateLimitError = TikTokRateLimitError;
+module.exports.ANALYTICS_SCOPE_KEY = ANALYTICS_SCOPE_KEY;
+module.exports.extractGrantedScopes = extractGrantedScopes;
+module.exports.resolveAnalyticsScopeStatus = resolveAnalyticsScopeStatus;
+module.exports.isAnalyticsScopeMissingError = isAnalyticsScopeMissingError;
 module.exports.buildSignature = buildSignature;
 module.exports.computeTokenExpiry = computeTokenExpiry;
 module.exports.parseNumericAmount = parseNumericAmount;

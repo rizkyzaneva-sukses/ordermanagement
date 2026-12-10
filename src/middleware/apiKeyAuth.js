@@ -166,10 +166,28 @@ function requireScope(scope) {
   };
 }
 
+/**
+ * Require the authenticated API key to include at least one of the listed scopes.
+ * @param {...string} scopes
+ */
+function requireAnyScope(...scopes) {
+  return (req, res, next) => {
+    if (!req.apiKey || !scopes.some((s) => hasScope(req.apiKey, s))) {
+      return res.status(403).json({
+        success: false,
+        error: `API key missing required scope (one of: ${scopes.join(', ')})`,
+        requiredScopes: scopes,
+      });
+    }
+    return next();
+  };
+}
+
 module.exports = {
   extractApiKey,
   createRateLimiter,
   createApiKeyAuthMiddleware,
   authenticateApiKey,
   requireScope,
+  requireAnyScope,
 };
