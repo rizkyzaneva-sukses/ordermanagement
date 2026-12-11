@@ -268,6 +268,11 @@ export const GLOSSARY = {
     body: 'Menarik pesanan terbaru dari semua toko dan memperbarui status pesanan lama, sekarang juga, tanpa menunggu sync otomatis tiap 15 menit.',
     hint: 'Tombol berhenti berputar setelah semua toko melapor (paling lama sekitar 90 detik).',
   },
+  'btn.exportOrders': {
+    title: 'Export Excel (.xlsx)',
+    body: 'Mengunduh semua pesanan sesuai tab dan filter yang sedang aktif (termasuk semua halaman) ke file Excel berisi 3 sheet: Daftar Pesanan (No. Pesanan, No. Referensi Produk, QTY Produk, Kurir, Status Cetak), Picking List (rekap total QTY per SKU), dan Ringkasan Paket (total paket belum/sudah dicetak & rekap per kurir).',
+    hint: 'Pilih tab Perlu Dikirim lalu atur filter Toko, Kurir, Status Cetak, atau Tanggal sebelum menekan Export Excel.',
+  },
   'btn.syncSelected': {
     title: 'Sinkron',
     body: 'Membaca ulang pesanan yang dicentang langsung dari Shopee. Angka di dalam kurung adalah jumlah pesanannya.',

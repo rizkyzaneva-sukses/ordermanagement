@@ -3,6 +3,7 @@
 import { useEffect, useState, useCallback, useRef } from 'react'
 import { useRouter, useSearchParams } from 'next/navigation'
 import api from '@/lib/api'
+import { downloadFile, readFileError } from '@/lib/download'
 import OrderActions from '@/components/OrderActions'
 import HelpTip, { HelpTipFor, Labelled } from '@/components/HelpTip'
 import FilterField from '@/components/FilterField'
@@ -17,6 +18,7 @@ import {
   Filter,
   Truck,
   FileDown,
+  Download,
   AlertTriangle,
   X,
   Clock,
@@ -537,6 +539,7 @@ export default function OrdersPage() {
   const [filtersOpen, setFiltersOpen] = useState(false)
   const [loading, setLoading] = useState(true)
   const [syncing, setSyncing] = useState(false)
+  const [exporting, setExporting] = useState(false)
   const [stores, setStores] = useState<Store[]>([])
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [bulkBusy, setBulkBusy] = useState(false)
@@ -1491,6 +1494,30 @@ export default function OrdersPage() {
     fetchOrders()
   }
 
+  /**
+   * Download all orders matching the active filters (across all pages) as an
+   * Excel workbook with Daftar Pesanan, Picking List, and Ringkasan Paket.
+   */
+  const handleExportOrders = async () => {
+    setExporting(true)
+    setBulkMessage(null)
+    try {
+      const params: Record<string, string> = {
+        ...currentFilters(),
+        printFilter,
+        sort,
+      }
+      await downloadFile('/orders/export', params, 'pesanan-export.xlsx')
+    } catch (err) {
+      setBulkMessage({
+        type: 'error',
+        text: await readFileError(err, 'Gagal mengunduh file export pesanan'),
+      })
+    } finally {
+      setExporting(false)
+    }
+  }
+
   const clearFilters = () => {
     setSearch('')
     setPlatform('')
@@ -2062,41 +2089,55 @@ export default function OrdersPage() {
                 <HelpTip term="filter.perPage" />
               </div>
             </div>
-            {totalPages > 1 && (
-            <div className="flex items-center gap-1">
-              <button
-                  onClick={() => setPage((p) => Math.max(1, p - 1))}
-                  disabled={page === 1}
-                  className="btn-ghost p-2"
-                >
-                  <ChevronLeft className="w-4 h-4" />
-                </button>
-                {Array.from({ length: Math.min(5, totalPages) }, (_, i) => {
-                  const pageNum = Math.max(1, Math.min(page - 2, totalPages - 4)) + i
-                  if (pageNum > totalPages) return null
-                  return (
-                    <button
-                      key={pageNum}
-                      onClick={() => setPage(pageNum)}
-                      className={`w-9 h-9 rounded-lg text-sm font-medium transition-colors ${
-                        page === pageNum
-                          ? 'bg-primary-600 text-white'
-                          : 'text-gray-600 dark:text-slate-400 hover:bg-gray-100 dark:hover:bg-slate-700'
-                      }`}
-                    >
-                      {pageNum}
-                    </button>
-                  )
-                })}
+            <div className="flex items-center justify-between sm:justify-end gap-2 w-full sm:w-auto flex-wrap">
+              <div className="flex items-center gap-1.5 shrink-0">
                 <button
-                  onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-                  disabled={page === totalPages}
-                  className="btn-ghost p-2"
+                  type="button"
+                  onClick={handleExportOrders}
+                  disabled={exporting || loading}
+                  className="btn-secondary flex items-center gap-2 text-sm py-1.5"
                 >
-                  <ChevronRight className="w-4 h-4" />
+                  {exporting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
+                  <span>{exporting ? 'Mengunduh…' : 'Export Excel'}</span>
                 </button>
+                <HelpTip term="btn.exportOrders" />
               </div>
-              )}
+              {totalPages > 1 && (
+              <div className="flex items-center gap-1">
+                <button
+                    onClick={() => setPage((p) => Math.max(1, p - 1))}
+                    disabled={page === 1}
+                    className="btn-ghost p-2"
+                  >
+                    <ChevronLeft className="w-4 h-4" />
+                  </button>
+                  {Array.from({ length: Math.min(5, totalPages) }, (_, i) => {
+                    const pageNum = Math.max(1, Math.min(page - 2, totalPages - 4)) + i
+                    if (pageNum > totalPages) return null
+                    return (
+                      <button
+                        key={pageNum}
+                        onClick={() => setPage(pageNum)}
+                        className={`w-9 h-9 rounded-lg text-sm font-medium transition-colors ${
+                          page === pageNum
+                            ? 'bg-primary-600 text-white'
+                            : 'text-gray-600 dark:text-slate-400 hover:bg-gray-100 dark:hover:bg-slate-700'
+                        }`}
+                      >
+                        {pageNum}
+                      </button>
+                    )
+                  })}
+                  <button
+                    onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                    disabled={page === totalPages}
+                    className="btn-ghost p-2"
+                  >
+                    <ChevronRight className="w-4 h-4" />
+                  </button>
+                </div>
+                )}
+            </div>
             </div>
           )}
           {/* Below `lg`, one card per order. Eleven columns squeezed into a phone

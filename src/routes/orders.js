@@ -15,6 +15,16 @@ const {
   statusFilter,
 } = require('../utils/orderTabs.js');
 const scheduler = require('../services/scheduler.js');
+const { buildListingSkuLookup } = require('../services/publicFormat.js');
+const {
+  MAX_EXPORT_ORDERS,
+  TAB_LABELS,
+  SUB_TAB_LABELS,
+  buildOrderExportWorkbook,
+  fileDateWib,
+} = require('../services/orderExport.js');
+
+const XLSX_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 
 // All order routes require auth
 router.use(authenticate);
@@ -145,6 +155,20 @@ async function buildOrderWhere(user, query = {}) {
 }
 
 /**
+ * Apply the print-status filter consistently between the list and export endpoints.
+ */
+function applyPrintFilter(where, printFilter) {
+  const listWhere = { ...where };
+  if (printFilter === 'unprinted' || printFilter === 'belum') {
+    listWhere.printedAt = null;
+    Object.assign(listWhere, NEVER_PRINTED);
+  } else if (printFilter === 'printed' || printFilter === 'sudah') {
+    listWhere.printedAt = { not: null };
+  }
+  return listWhere;
+}
+
+/**
  * GET / - List orders with filters
  */
 router.get('/', async (req, res) => {
@@ -173,14 +197,7 @@ router.get('/', async (req, res) => {
     // number, which hid every order still waiting on one — they appeared
     // nowhere at all, since they fell outside the printed bucket too. They are
     // shown now and simply cannot be selected for printing.
-    const listWhere = { ...where };
-    if (printFilter === 'unprinted' || printFilter === 'belum') {
-      listWhere.printedAt = null;
-      Object.assign(listWhere, NEVER_PRINTED);
-    } else if (printFilter === 'printed' || printFilter === 'sudah') {
-      listWhere.printedAt = { not: null };
-    }
-    // 'all' / 'semua' → no printedAt filter
+    const listWhere = applyPrintFilter(where, printFilter);
 
     const [orders, total] = await Promise.all([
       prisma.order.findMany({
@@ -287,6 +304,106 @@ router.get('/', async (req, res) => {
     return res.status(statusCode).json({
       success: false,
       error: statusCode >= 500 ? 'Failed to list orders' : err.message,
+    });
+  }
+});
+
+/**
+ * GET /export - Download filtered orders as an .xlsx workbook
+ * (Daftar Pesanan, Picking List, and Ringkasan Paket).
+ *
+ * Uses the exact same filter parameters as GET /orders so what the operator
+ * downloads always agrees with the table they launched it from.
+ */
+router.get('/export', async (req, res) => {
+  try {
+    const user = req.user;
+    const {
+      printFilter = 'semua',
+      sort = DEFAULT_SORT,
+      storeId,
+      platform,
+      courier,
+      dateFrom,
+      dateTo,
+      search,
+    } = req.query;
+
+    const activeSort = Object.prototype.hasOwnProperty.call(SORT_ORDERS, sort) ? sort : DEFAULT_SORT;
+    const { where, activeTab, activeSubTab } = await buildOrderWhere(user, req.query);
+    const listWhere = applyPrintFilter(where, printFilter);
+
+    const total = await prisma.order.count({ where: listWhere });
+    if (total === 0) {
+      return res.status(400).json({
+        success: false,
+        error: 'Tidak ada pesanan yang cocok dengan filter ini untuk diexport.',
+      });
+    }
+    if (total > MAX_EXPORT_ORDERS) {
+      return res.status(400).json({
+        success: false,
+        error: `Ada ${total} pesanan pada filter ini, melebihi batas ${MAX_EXPORT_ORDERS} paket per file. Persempit rentang tanggal atau pilih satu toko dulu.`,
+      });
+    }
+
+    const orders = await prisma.order.findMany({
+      where: listWhere,
+      include: {
+        store: { select: { id: true, name: true, platform: true } },
+      },
+      orderBy: SORT_ORDERS[activeSort],
+    });
+
+    const listingLookup = await buildListingSkuLookup(orders);
+
+    let storeName = 'Semua Toko';
+    if (storeId) {
+      const storeRow = orders[0]?.store || await prisma.store.findUnique({
+        where: { id: String(storeId) },
+        select: { name: true },
+      });
+      storeName = storeRow?.name || 'Toko';
+    }
+
+    const printFilterLabel =
+      printFilter === 'unprinted' || printFilter === 'belum'
+        ? 'Belum Dicetak'
+        : printFilter === 'printed' || printFilter === 'sudah'
+          ? 'Sudah Dicetak'
+          : 'Semua Status Cetak';
+
+    const buffer = await buildOrderExportWorkbook(orders, listingLookup, {
+      tabLabel: TAB_LABELS[activeTab] || activeTab,
+      subTabLabel: activeTab === 'toShip' ? (SUB_TAB_LABELS[activeSubTab] || activeSubTab) : '',
+      storeName,
+      platform: platform ? String(platform) : 'Semua Platform',
+      courier: courier ? String(courier) : 'Semua Kurir',
+      printFilterLabel,
+      dateFrom: dateFrom ? String(dateFrom) : '',
+      dateTo: dateTo ? String(dateTo) : '',
+      search: search ? String(search) : '',
+    });
+
+    const slugify = (s) =>
+      String(s || '')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-|-$/g, '');
+
+    const tabSlug = slugify(TAB_LABELS[activeTab] || activeTab) || 'pesanan';
+    const storeSlug = storeId ? (slugify(storeName) || 'toko') : 'semua-toko';
+    const filename = `pesanan-${tabSlug}-${storeSlug}-${fileDateWib()}.xlsx`;
+
+    res.setHeader('Content-Type', XLSX_TYPE);
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    return res.send(buffer);
+  } catch (err) {
+    const statusCode = err.statusCode || 500;
+    if (statusCode >= 500) console.error('GET /orders/export error:', err);
+    return res.status(statusCode).json({
+      success: false,
+      error: statusCode >= 500 ? 'Gagal membuat file export pesanan' : err.message,
     });
   }
 });
