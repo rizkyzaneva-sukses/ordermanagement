@@ -40,6 +40,9 @@ const config = {
     baseUrl: 'https://open-api.tiktokglobalshop.com',
     authBaseUrl: 'https://auth.tiktok-shops.com',
     authorizeUrl: 'https://services.tiktokshop.com/open/authorize',
+    // Default document_type for GET /fulfillment/202309/packages/{package_id}/shipping_documents.
+    // SHIPPING_LABEL_AND_PACKING_SLIP requests the courier label together with the product/SKU list.
+    awbDocumentType: process.env.TIKTOK_AWB_DOCUMENT_TYPE || 'SHIPPING_LABEL_AND_PACKING_SLIP',
   },
 
   upload: {

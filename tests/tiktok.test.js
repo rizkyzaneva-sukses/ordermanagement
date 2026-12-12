@@ -312,13 +312,15 @@ test('rate-limit code throws TikTokRateLimitError and retries, while non-transie
   assert.equal(bizCalls, 1);
 });
 
-test('fetchShippingDocument calls shipping_documents and returns verified PDF bytes', async () => {
+test('fetchShippingDocument requests SHIPPING_LABEL_AND_PACKING_SLIP by default and returns verified PDF bytes', async () => {
   const pdfBytes = Buffer.from('%PDF-1.4\n1 0 obj<<>>endobj\n%%EOF');
+  const seenUrls = [];
   const svc = new TiktokService({
     appKey: 'k',
     appSecret: 's',
     fetch: async (url) => {
       if (url.includes('/shipping_documents')) {
+        seenUrls.push(url);
         return {
           ok: true,
           status: 200,
@@ -339,8 +341,19 @@ test('fetchShippingDocument calls shipping_documents and returns verified PDF by
 
   const doc = await svc.fetchShippingDocument('tok', 'CIPHER', 'PKG_99');
   assert.equal(doc.format, 'pdf');
+  assert.equal(doc.documentType, 'SHIPPING_LABEL_AND_PACKING_SLIP');
   assert.equal(doc.trackingNumber, 'JX123456789');
   assert.equal(doc.buffer.toString('latin1'), pdfBytes.toString('latin1'));
+  const defaultParams = new URL(seenUrls[0]).searchParams;
+  assert.equal(defaultParams.get('document_type'), 'SHIPPING_LABEL_AND_PACKING_SLIP');
+  assert.equal(defaultParams.get('document_size'), 'A6');
+  assert.equal(defaultParams.get('document_format'), 'PDF');
+
+  const plainDoc = await svc.fetchShippingDocument('tok', 'CIPHER', 'PKG_99', {
+    documentType: 'SHIPPING_LABEL',
+  });
+  assert.equal(plainDoc.documentType, 'SHIPPING_LABEL');
+  assert.equal(new URL(seenUrls[1]).searchParams.get('document_type'), 'SHIPPING_LABEL');
 });
 
 // ── Order status & package expansion ──────────────────────────────────────────

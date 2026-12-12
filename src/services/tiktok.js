@@ -785,17 +785,23 @@ class TiktokService {
    * Request the official shipping document URL for a package
    * (`GET /fulfillment/202309/packages/{package_id}/shipping_documents`).
    *
+   * Official OAS `document_type` values: `SHIPPING_LABEL`, `PACKING_SLIP`,
+   * `SHIPPING_LABEL_AND_PACKING_SLIP`, `SHIPPING_LABEL_PICTURE`, `HAZMAT_LABEL`,
+   * `INVOICE_LABEL`. Defaults to `SHIPPING_LABEL_AND_PACKING_SLIP` so the
+   * warehouse receives product name, SKU, Seller SKU and quantity alongside
+   * the courier label.
+   *
    * @param {string} accessToken
    * @param {string} shopCipher
    * @param {string} packageId
    * @param {Object} [options={}]
-   * @returns {Promise<{ docUrl: string|null, trackingNumber: string|null, raw: Object }>}
+   * @returns {Promise<{ docUrl: string|null, trackingNumber: string|null, documentType: string, raw: Object }>}
    */
   async getShippingDocument(accessToken, shopCipher, packageId, options = {}) {
     if (!shopCipher) throw new Error('TikTok shop_cipher is required');
     if (!packageId) throw new Error('TikTok package_id is required');
 
-    const documentType = options.documentType || 'SHIPPING_LABEL';
+    const documentType = options.documentType || 'SHIPPING_LABEL_AND_PACKING_SLIP';
     const documentSize = options.documentSize || 'A6';
     const documentFormat = options.documentFormat || 'PDF';
 

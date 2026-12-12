@@ -299,7 +299,7 @@ export const GLOSSARY = {
   },
   'btn.printTiktok': {
     title: 'Cetak Resi TikTok',
-    body: 'Mencetak label untuk pesanan TikTok Shop yang dipilih.',
+    body: 'Mengunduh resi resmi beserta daftar produk (packing slip) dari TikTok Shop untuk pesanan terpilih. Pesanan lalu ditandai Dicetak.',
   },
   'btn.refreshTrackingAll': {
     title: 'Ambil semua nomor resi',

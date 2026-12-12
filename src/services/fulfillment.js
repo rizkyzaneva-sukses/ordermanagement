@@ -2052,7 +2052,7 @@ async function fetchAwb(orderRowIds, options = {}) {
         }
 
         const doc = await tiktokService.fetchShippingDocument(accessToken, shopCipher, packageId, {
-          documentType: options.shippingDocumentType || 'SHIPPING_LABEL',
+          documentType: options.shippingDocumentType || config.tiktok.awbDocumentType,
           documentSize: 'A6',
           documentFormat: 'PDF',
         });
